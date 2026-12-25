@@ -77,6 +77,8 @@ fn apply_verified_offline_license(
         settings.first_launch_epoch_ms = anchor;
     }
     settings.pro_license_key = normalized_key.clone();
+    settings.cached_cloud_license_key.clear();
+    settings.cached_cloud_expires_at_epoch_ms = 0;
     store.save(&settings)?;
 
     let entitlements = resolve_entitlements(&settings, anchor, now_epoch_ms);
@@ -106,6 +108,7 @@ fn apply_verified_cloud_license(
     if anchor > 0 {
         settings.first_launch_epoch_ms = anchor;
     }
+    settings.pro_license_key.clear();
     settings.cached_cloud_license_key = normalized_key.clone();
     settings.cached_cloud_expires_at_epoch_ms = expires_at_epoch_ms;
     store.save(&settings)?;
@@ -535,5 +538,71 @@ mod tests {
         .expect("deactivate license");
         assert_eq!(after_deact.access_tier, AccessTier::FreeExpired);
         assert_eq!(store.load().pro_license_key, "");
+    }
+
+    #[test]
+    fn test_switching_between_offline_and_cloud_licenses_clears_prior_key() {
+        let tmp = TempDirGuard::new("smartcast-license-switch");
+        let store = SettingsStore::new(tmp.0.clone());
+        let t0 = 1_780_000_000_000i64;
+        let expired_now = t0 + TRIAL_DURATION_MS + 60_000;
+        let cloud_exp = expired_now + 86_400_000; // +1 day
+
+        // 1. Activate offline key first
+        let offline1 = apply_verified_offline_license(
+            &store,
+            "SMARTCAST-PRO-Y4V3LZ44-E5G2QFP7".to_string(),
+            "Y4V3LZ44".to_string(),
+            expired_now,
+            |s, n| resolve_first_launch_epoch_ms(s, Some(t0), n),
+        )
+        .expect("activate offline license");
+        assert!(!offline1.is_cloud_key);
+        assert!(!offline1.entitlements.is_cloud_license);
+        let s1 = store.load();
+        assert_eq!(s1.pro_license_key, "SMARTCAST-PRO-Y4V3LZ44-E5G2QFP7");
+        assert_eq!(s1.cached_cloud_license_key, "");
+        assert_eq!(s1.cached_cloud_expires_at_epoch_ms, 0);
+
+        // 2. Switch offline -> cloud: old offline key must be cleared and entitlements must report cloud
+        let cloud = apply_verified_cloud_license(
+            &store,
+            "SC-PRO-3650D-ABCDEF".to_string(),
+            cloud_exp,
+            "pro".to_string(),
+            "Ustadh Bilal".to_string(),
+            expired_now,
+            |s, n| resolve_first_launch_epoch_ms(s, Some(t0), n),
+        )
+        .expect("switch to cloud license");
+        assert!(cloud.is_cloud_key);
+        assert!(cloud.entitlements.is_cloud_license);
+        assert_eq!(cloud.entitlements.access_tier, AccessTier::PaidPro);
+        let s2 = store.load();
+        assert_eq!(s2.pro_license_key, "");
+        assert_eq!(s2.cached_cloud_license_key, "SC-PRO-3650D-ABCDEF");
+        assert_eq!(s2.cached_cloud_expires_at_epoch_ms, cloud_exp);
+
+        // Once the cloud key expires, the cleared offline key must NOT keep PaidPro active
+        let after_cloud_exp = resolve_entitlements(&s2, t0, cloud_exp + 1_000);
+        assert_eq!(after_cloud_exp.access_tier, AccessTier::FreeExpired);
+        assert!(!after_cloud_exp.is_pro);
+
+        // 3. Switch cloud -> offline: stale cloud key & expiration must be cleared
+        let offline2 = apply_verified_offline_license(
+            &store,
+            "SMARTCAST-PRO-Y4V3LZ44-E5G2QFP7".to_string(),
+            "Y4V3LZ44".to_string(),
+            expired_now,
+            |s, n| resolve_first_launch_epoch_ms(s, Some(t0), n),
+        )
+        .expect("switch back to offline license");
+        assert!(!offline2.is_cloud_key);
+        assert!(!offline2.entitlements.is_cloud_license);
+        assert_eq!(offline2.entitlements.access_tier, AccessTier::PaidPro);
+        let s3 = store.load();
+        assert_eq!(s3.pro_license_key, "SMARTCAST-PRO-Y4V3LZ44-E5G2QFP7");
+        assert_eq!(s3.cached_cloud_license_key, "");
+        assert_eq!(s3.cached_cloud_expires_at_epoch_ms, 0);
     }
 }
