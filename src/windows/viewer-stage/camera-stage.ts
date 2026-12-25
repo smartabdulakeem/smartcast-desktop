@@ -14,6 +14,7 @@ import {
   emitSync,
   SYNC_EVENTS,
   type CameraRectSync,
+  type PhoneCamStatusPayload,
   type ScreenRect,
 } from '../../shared/ipc';
 import { LazyAiSegmenter } from './ai-segmenter';
@@ -38,6 +39,8 @@ export class CameraStageController {
   private readonly shellEl: HTMLDivElement;
   private readonly frameEl: HTMLDivElement;
   private readonly videoEl: HTMLVideoElement;
+  private readonly nativeCanvasEl: HTMLCanvasElement;
+  private readonly nativeCtx: CanvasRenderingContext2D | null;
   private readonly aiCanvasEl: HTMLCanvasElement;
   private readonly labelEl: HTMLDivElement;
   private readonly statusHintEl: HTMLDivElement;
@@ -53,6 +56,10 @@ export class CameraStageController {
   private mediaStream: MediaStream | null = null;
   private peerConnection: RTCPeerConnection | null = null;
   private pendingRemoteIce: RTCIceCandidateInit[] = [];
+  private nativeFrameSocket: WebSocket | null = null;
+  private nativeFrameUrl: string | null = null;
+  private nativeDecoding = false;
+  private nativeStreamActive = false;
   private segmenter: LazyAiSegmenter | null = null;
 
   private dragging = false;
@@ -88,6 +95,11 @@ export class CameraStageController {
     this.videoEl.playsInline = true;
     this.videoEl.muted = true;
 
+    this.nativeCanvasEl = document.createElement('canvas');
+    this.nativeCanvasEl.className = 'stage-camera-native-canvas';
+    this.nativeCanvasEl.style.display = 'none';
+    this.nativeCtx = this.nativeCanvasEl.getContext('2d');
+
     this.aiCanvasEl = document.createElement('canvas');
     this.aiCanvasEl.className = 'stage-camera-ai-canvas';
     this.aiCanvasEl.style.display = 'none';
@@ -96,7 +108,12 @@ export class CameraStageController {
     this.statusHintEl.className = 'stage-camera-placeholder';
     this.statusHintEl.textContent = 'Connecting camera…';
 
-    this.frameEl.append(this.videoEl, this.aiCanvasEl, this.statusHintEl);
+    this.frameEl.append(
+      this.videoEl,
+      this.nativeCanvasEl,
+      this.aiCanvasEl,
+      this.statusHintEl,
+    );
 
     this.labelEl = document.createElement('div');
     this.labelEl.className = 'stage-camera-label';
@@ -246,6 +263,34 @@ export class CameraStageController {
     }
   }
 
+  /**
+   * Handles native SmartCast Android phone-camera status updates (`smartcast://phone-cam-status`).
+   * Automatically switches `viewer-stage` to the zero-latency localhost binary frame relay when
+   * SmartCast Android connects to `/ws-native`.
+   */
+  handlePhoneCamStatus(status: PhoneCamStatusPayload): void {
+    if (
+      this.settings.cameraSourceMode !== 'wifi_qr' &&
+      this.settings.cameraSourceMode !== 'usb_bridge'
+    ) {
+      return;
+    }
+    if (status.connected && status.nativeStream && status.viewerWsUrl) {
+      if (this.visible) {
+        this.connectNativeFrameSocket(status.viewerWsUrl);
+      }
+    } else if (!status.connected && this.nativeStreamActive) {
+      this.closeNativeFrameSocket();
+      if (this.visible) {
+        this.statusHintEl.textContent =
+          this.settings.cameraSourceMode === 'wifi_qr'
+            ? 'Waiting for Wi-Fi / Hotspot Phone…'
+            : 'Waiting for USB Android…';
+        this.statusHintEl.style.display = 'flex';
+      }
+    }
+  }
+
   getInteractiveRect(): ScreenRect | null {
     if (!this.visible || this.shellEl.style.display === 'none') return null;
     // Half-screen layouts are controlled via the invisible split handle in presenter-hud
@@ -271,11 +316,20 @@ export class CameraStageController {
     } else {
       const label =
         this.settings.cameraSourceMode === 'wifi_qr'
-          ? 'Waiting for Wi-Fi Phone…'
+          ? 'Waiting for Wi-Fi / Hotspot Phone…'
           : 'Waiting for USB Android…';
       this.statusHintEl.textContent = label;
       this.initPhonePeerReceiver();
-      // If phone is already paired on the bridge, request an immediate offer
+      // Check if SmartCast Android is already connected natively (or viewer relay is ready)
+      try {
+        const status = await api.getPhoneBridgeStatus();
+        if (status?.viewerWsUrl) {
+          this.connectNativeFrameSocket(status.viewerWsUrl);
+        }
+      } catch {
+        // Ignore if bridge not yet started
+      }
+      // If browser WebRTC phone is already paired on the bridge, request an immediate offer
       void api.sendWebrtcSignal({ type: 'request_offer' }).catch(() => {});
     }
   }
@@ -388,8 +442,96 @@ export class CameraStageController {
     this.pendingRemoteIce = [];
   }
 
+  private connectNativeFrameSocket(wsUrl: string): void {
+    if (
+      this.nativeFrameSocket &&
+      this.nativeFrameUrl === wsUrl &&
+      (this.nativeFrameSocket.readyState === WebSocket.OPEN ||
+        this.nativeFrameSocket.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    this.closeNativeFrameSocket();
+    this.nativeFrameUrl = wsUrl;
+
+    try {
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.nativeFrameSocket = ws;
+
+      ws.onmessage = (event) => {
+        if (!(event.data instanceof ArrayBuffer) || this.nativeDecoding || !this.visible) {
+          // Drop frame cleanly if a decode is still in flight so latency stays < 40 ms
+          return;
+        }
+        this.nativeDecoding = true;
+        const blob = new Blob([event.data], { type: 'image/jpeg' });
+        createImageBitmap(blob)
+          .then((bitmap) => {
+            if (!this.visible || this.nativeFrameSocket !== ws) {
+              bitmap.close();
+              return;
+            }
+            if (!this.nativeStreamActive) {
+              this.nativeStreamActive = true;
+              this.videoEl.style.display = 'none';
+              this.nativeCanvasEl.style.display = 'block';
+              this.statusHintEl.style.display = 'none';
+              this.syncAiSegmenter();
+            }
+            if (
+              this.nativeCanvasEl.width !== bitmap.width ||
+              this.nativeCanvasEl.height !== bitmap.height
+            ) {
+              this.nativeCanvasEl.width = bitmap.width;
+              this.nativeCanvasEl.height = bitmap.height;
+            }
+            this.nativeCtx?.drawImage(bitmap, 0, 0);
+            bitmap.close();
+          })
+          .catch(() => {
+            // Ignore malformed JPEG frame
+          })
+          .finally(() => {
+            this.nativeDecoding = false;
+          });
+      };
+
+      ws.onclose = () => {
+        if (this.nativeFrameSocket === ws) {
+          this.nativeFrameSocket = null;
+          this.nativeFrameUrl = null;
+        }
+      };
+    } catch {
+      this.nativeFrameSocket = null;
+      this.nativeFrameUrl = null;
+    }
+  }
+
+  private closeNativeFrameSocket(): void {
+    if (this.nativeFrameSocket) {
+      try {
+        this.nativeFrameSocket.onmessage = null;
+        this.nativeFrameSocket.onclose = null;
+        this.nativeFrameSocket.close();
+      } catch {
+        // Ignore close race
+      }
+      this.nativeFrameSocket = null;
+    }
+    this.nativeFrameUrl = null;
+    this.nativeDecoding = false;
+    this.nativeStreamActive = false;
+    this.nativeCanvasEl.style.display = 'none';
+    this.nativeCanvasEl.width = 0;
+    this.nativeCanvasEl.height = 0;
+    this.videoEl.style.display = 'block';
+  }
+
   private teardownSources(): void {
     this.closePeerConnection();
+    this.closeNativeFrameSocket();
     if (this.mediaStream) {
       this.mediaStream.getTracks().forEach((t) => t.stop());
       this.mediaStream = null;
@@ -404,26 +546,31 @@ export class CameraStageController {
       mode !== 'original' &&
       this.entitlements.canUseAiBackgroundRemoval;
 
+    const activeSource = this.nativeStreamActive ? this.nativeCanvasEl : this.videoEl;
+
     if (!allowAi) {
-      // Thermal & RAM discipline: immediately release segmenter & render raw GPU <video>
+      // Thermal & RAM discipline: immediately release segmenter & render raw GPU video/native canvas
       this.disposeSegmenter();
       this.aiCanvasEl.style.display = 'none';
       this.videoEl.style.opacity = '1';
+      this.nativeCanvasEl.style.opacity = '1';
       return;
     }
 
-    // Keep <video> decoded on GPU but visually replaced by segmented canvas
+    // Visually replace raw source with segmented canvas while keeping source decoding live
     this.aiCanvasEl.style.display = 'block';
     this.videoEl.style.opacity = '0.001';
+    this.nativeCanvasEl.style.opacity = '0.001';
 
     if (!this.segmenter) {
-      this.segmenter = new LazyAiSegmenter(this.videoEl, this.aiCanvasEl, {
+      this.segmenter = new LazyAiSegmenter(activeSource, this.aiCanvasEl, {
         mode,
         solidBgColorArgb: this.settings.cameraSolidBgColorArgb,
         fpsCap: this.settings.cameraFpsCap,
         mirrored: this.settings.cameraMirror,
       });
     } else {
+      this.segmenter.setSource(activeSource);
       this.segmenter.updateOptions({
         mode,
         solidBgColorArgb: this.settings.cameraSolidBgColorArgb,
@@ -514,9 +661,9 @@ export class CameraStageController {
     }
 
     this.frameEl.style.background = isBorderless ? 'transparent' : '#020617';
-    this.videoEl.style.transform = this.settings.cameraMirror
-      ? 'scaleX(-1)'
-      : 'none';
+    const mirrorTransform = this.settings.cameraMirror ? 'scaleX(-1)' : 'none';
+    this.videoEl.style.transform = mirrorTransform;
+    this.nativeCanvasEl.style.transform = mirrorTransform;
 
     this.applyRingStyle();
 

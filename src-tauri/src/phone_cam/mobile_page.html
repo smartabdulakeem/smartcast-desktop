@@ -521,7 +521,7 @@
           setStatus('error', 'Camera denied');
           showNotice(
             'Camera Permission Needed',
-            `SmartCast could not open the camera (${err && err.name ? err.name : 'permission denied'}). Tap below to retry.`,
+            `SmartCast could not open the camera (${err && err.name ? err.name : 'permission denied'}). If Android says "Close any bubbles or overlays", hide floating bubbles on your phone and tap Allow Camera—or use SmartCast Android → Use as PC Camera for zero browser prompts.`,
             'Allow Camera',
             () => { hideNotice(); init(); }
           );

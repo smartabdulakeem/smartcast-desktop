@@ -23,6 +23,8 @@ pub struct PhoneSessionInfo {
     pub lan_ip: Option<String>,
     pub device_serial: Option<String>,
     pub phone_connected: bool,
+    pub native_stream: bool,
+    pub viewer_ws_url: Option<String>,
 }
 
 /// Generates a cryptographically random 128-bit session token encoded as 32 uppercase hex characters.
@@ -265,6 +267,8 @@ mod tests {
             lan_ip: Some("192.168.1.42".to_string()),
             device_serial: None,
             phone_connected: false,
+            native_stream: false,
+            viewer_ws_url: Some("ws://127.0.0.1:5556/viewer-frames?token=XYZ".to_string()),
         };
         let json = serde_json::to_string(&info).expect("serialize PhoneSessionInfo");
         assert!(json.contains("\"mode\":\"wifi_qr\""));
@@ -272,5 +276,7 @@ mod tests {
         assert!(json.contains("\"lanIp\":\"192.168.1.42\""));
         assert!(json.contains("\"deviceSerial\":null"));
         assert!(json.contains("\"phoneConnected\":false"));
+        assert!(json.contains("\"nativeStream\":false"));
+        assert!(json.contains("\"viewerWsUrl\":\"ws://127.0.0.1:5556/viewer-frames?token=XYZ\""));
     }
 }

@@ -85,7 +85,7 @@ export function renderPhoneCamTab(
             📷 System / Virtual Webcams ${settings.cameraSourceMode === 'system' ? '✓' : ''}
           </button>
           <button type="button" data-cam-sub="wifi_qr" class="sc-btn ${activeSubTab === 'wifi_qr' ? 'sc-btn-primary' : ''}" style="flex:1;">
-            📶 Wi-Fi QR Phone Camera ${settings.cameraSourceMode === 'wifi_qr' ? '✓' : ''}
+            📶 Wi-Fi / Hotspot QR ${settings.cameraSourceMode === 'wifi_qr' ? '✓' : ''}
           </button>
           <button type="button" data-cam-sub="usb_bridge" class="sc-btn ${activeSubTab === 'usb_bridge' ? 'sc-btn-primary' : ''}" style="flex:1;">
             🔌 Wired USB Android Bridge ${settings.cameraSourceMode === 'usb_bridge' ? '✓' : ''}
@@ -136,14 +136,16 @@ export function renderPhoneCamTab(
               <div class="sc-grid-2">
                 <div class="sc-card" style="display:flex;flex-direction:column;gap:12px;">
                   <div class="sc-card-title" style="margin-bottom:0;">
-                    <span>Wi-Fi QR Browser Link (Zero App Install)</span>
+                    <span>Wi-Fi / Phone Hotspot QR Link</span>
                     <span class="sc-badge ${phoneStatus.connected && phoneStatus.mode === 'wifi_qr' ? 'sc-badge-ok' : ''}">
-                      ${phoneStatus.connected && phoneStatus.mode === 'wifi_qr' ? `● Connected (${escapeHtml(phoneStatus.deviceLabel ?? 'Phone')})` : isWifiActive ? '⏳ Waiting for scan…' : 'Stopped'}
+                      ${phoneStatus.connected && phoneStatus.mode === 'wifi_qr' ? `● Connected (${escapeHtml(phoneStatus.deviceLabel ?? (phoneStatus.nativeStream ? 'SmartCast Android' : 'Phone'))})` : isWifiActive ? '⏳ Waiting for scan…' : 'Stopped'}
                     </span>
                   </div>
 
                   <div class="sc-muted">
-                    Works on any Android or iPhone on the same Wi-Fi network via local WebRTC — zero cloud upload.
+                    Works on <strong>your Phone's Hotspot OR the same Wi-Fi router</strong> (100% private local network, zero cloud upload).<br/>
+                    <strong>Best on Android:</strong> Open <strong>SmartCast Android → Use as PC Camera → Scan QR</strong> (zero browser popups or overlay blocks).<br/>
+                    <strong>iPhone / Browser:</strong> Scan with your phone's camera app.
                   </div>
 
                   <div style="display:flex;flex-wrap:wrap;gap:8px;">

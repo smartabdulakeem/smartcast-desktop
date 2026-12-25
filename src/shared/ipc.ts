@@ -136,12 +136,16 @@ export interface PhoneSessionInfo {
   lanIp: string | null;
   deviceSerial: string | null;
   phoneConnected: boolean;
+  nativeStream: boolean;
+  viewerWsUrl: string | null;
 }
 
 export interface PhoneCamStatusPayload {
   connected: boolean;
   mode: PhoneBridgeMode | null;
   deviceLabel: string | null;
+  nativeStream: boolean;
+  viewerWsUrl: string | null;
 }
 
 export type AdbDeviceState = 'device' | 'offline' | 'unauthorized' | { other: string };

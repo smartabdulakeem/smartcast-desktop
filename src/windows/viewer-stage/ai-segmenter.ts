@@ -14,6 +14,8 @@ import { argbToRgba } from '../../shared/ipc';
  *   for `'cutout'`, `'solid_color'`, and `'blur'` modes at `fpsCap`.
  * - `dispose()` immediately cancels rAF and zeroes canvas backing stores to release RAM/GPU.
  */
+export type SegmenterMediaSource = HTMLVideoElement | HTMLCanvasElement;
+
 export class LazyAiSegmenter {
   private readonly outputCanvas: HTMLCanvasElement;
   private readonly outCtx: CanvasRenderingContext2D;
@@ -35,7 +37,7 @@ export class LazyAiSegmenter {
   private prevMask: Float32Array | null = null;
 
   constructor(
-    private readonly videoEl: HTMLVideoElement,
+    private sourceEl: SegmenterMediaSource,
     outputCanvas: HTMLCanvasElement,
     options: {
       mode: BackgroundMode;
@@ -91,6 +93,10 @@ export class LazyAiSegmenter {
     return this.modelReady;
   }
 
+  setSource(sourceEl: SegmenterMediaSource): void {
+    this.sourceEl = sourceEl;
+  }
+
   updateOptions(options: {
     mode: BackgroundMode;
     solidBgColorArgb: number;
@@ -122,11 +128,21 @@ export class LazyAiSegmenter {
   }
 
   private processFrame(): void {
-    const v = this.videoEl;
-    if (v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
+    const src = this.sourceEl;
+    let srcW = 0;
+    let srcH = 0;
+    if (src instanceof HTMLVideoElement) {
+      if (src.readyState < 2 || src.videoWidth === 0 || src.videoHeight === 0) return;
+      srcW = src.videoWidth;
+      srcH = src.videoHeight;
+    } else {
+      if (src.width === 0 || src.height === 0) return;
+      srcW = src.width;
+      srcH = src.height;
+    }
 
-    const outW = Math.min(640, v.videoWidth);
-    const outH = Math.max(1, Math.round((outW * v.videoHeight) / v.videoWidth));
+    const outW = Math.min(640, srcW);
+    const outH = Math.max(1, Math.round((outW * srcH) / srcW));
 
     if (this.outputCanvas.width !== outW || this.outputCanvas.height !== outH) {
       this.outputCanvas.width = outW;
@@ -140,13 +156,13 @@ export class LazyAiSegmenter {
     const mw = this.maskCanvas.width;
     const mh = this.maskCanvas.height;
 
-    // 1. Sample scaled video frame into tiny mask buffer
+    // 1. Sample scaled source frame into tiny mask buffer
     this.maskCtx.save();
     if (this.mirrored) {
       this.maskCtx.translate(mw, 0);
       this.maskCtx.scale(-1, 1);
     }
-    this.maskCtx.drawImage(v, 0, 0, mw, mh);
+    this.maskCtx.drawImage(src, 0, 0, mw, mh);
     this.maskCtx.restore();
 
     const frame = this.maskCtx.getImageData(0, 0, mw, mh);
@@ -228,7 +244,7 @@ export class LazyAiSegmenter {
       fg.translate(outW, 0);
       fg.scale(-1, 1);
     }
-    fg.drawImage(v, 0, 0, outW, outH);
+    fg.drawImage(src, 0, 0, outW, outH);
     fg.restore();
 
     fg.save();
@@ -254,7 +270,7 @@ export class LazyAiSegmenter {
         bc.translate(outW, 0);
         bc.scale(-1, 1);
       }
-      bc.drawImage(v, -12, -12, outW + 24, outH + 24);
+      bc.drawImage(src, -12, -12, outW + 24, outH + 24);
       bc.restore();
 
       out.drawImage(this.blurCanvas, 0, 0, outW, outH);

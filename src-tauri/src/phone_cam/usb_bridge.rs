@@ -188,6 +188,42 @@ pub fn remove_usb_reverse(adb_path: &Path, serial: &str, port: u16) {
     let _ = run_adb_command(adb_path, &["-s", serial, "reverse", "--remove", &spec]);
 }
 
+/// Attempts to launch SmartCast Android's native `PcCameraActivity` directly with the USB pairing URL
+/// (zero browser permission prompts, zero Chrome overlay block). Falls back to `launch_phone_browser`
+/// if SmartCast Android v1.2.0+ is not installed on the connected phone.
+pub fn launch_smartcast_android_pc_cam(
+    adb_path: &Path,
+    serial: &str,
+    url: &str,
+) -> Result<(), String> {
+    if url.contains('\'') || url.contains('\n') || url.contains('\r') {
+        return Err("Refusing to launch unsafe URL on Android device".to_string());
+    }
+    let quoted_url = format!("'{url}'");
+    if let Ok(output) = run_adb_command(
+        adb_path,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "com.presentercast/.pccam.PcCameraActivity",
+            "--es",
+            "pc_url",
+            &quoted_url,
+        ],
+    ) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() && !stdout.contains("Error:") && !stderr.contains("Error:") {
+            return Ok(());
+        }
+    }
+    launch_phone_browser(adb_path, serial, url)
+}
+
 /// Opens the local SmartCast camera bridge URL in Android's default browser via ADB Intent.
 pub fn launch_phone_browser(adb_path: &Path, serial: &str, url: &str) -> Result<(), String> {
     if url.contains('\'') || url.contains('\n') || url.contains('\r') {

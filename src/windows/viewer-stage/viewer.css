@@ -37,6 +37,7 @@
 }
 
 .stage-camera-video,
+.stage-camera-native-canvas,
 .stage-camera-ai-canvas {
   position: absolute;
   inset: 0;

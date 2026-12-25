@@ -11,6 +11,7 @@ import {
   type CameraCmdSync,
   type DrawStateSync,
   type MicRmsPayload,
+  type PhoneCamStatusPayload,
   type ScreenRect,
 } from '../../shared/ipc';
 import { AnnotationCanvasController } from './annotation-canvas';
@@ -191,6 +192,11 @@ async function bootstrapViewerStage(): Promise<void> {
   // Incoming WebRTC signals from Wi-Fi QR or USB Android phone bridge
   await listenEvent<Record<string, unknown>>(RUST_EVENTS.WEBRTC_SIGNAL, (signal) => {
     void cameraStage.handleWebrtcSignal(signal);
+  });
+
+  // Incoming SmartCast Android native stream status updates
+  await listenEvent<PhoneCamStatusPayload>(RUST_EVENTS.PHONE_CAM_STATUS, (status) => {
+    cameraStage.handlePhoneCamStatus(status);
   });
 }
 

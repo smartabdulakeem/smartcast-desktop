@@ -1,6 +1,6 @@
 [package]
 name = "smartcast-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "SmartCast Desktop — Ultra-lightweight teaching screen recorder with invisible presenter controls"
 authors = ["SmartStudio"]
 edition = "2021"

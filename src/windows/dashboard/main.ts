@@ -96,7 +96,9 @@ async function bootstrapDashboard(): Promise<void> {
   let phoneStatus: PhoneCamStatusPayload = {
     connected: Boolean(phoneSession0?.phoneConnected),
     mode: phoneSession0?.mode ?? null,
-    deviceLabel: null,
+    deviceLabel: phoneSession0?.nativeStream ? 'SmartCast Android' : null,
+    nativeStream: Boolean(phoneSession0?.nativeStream),
+    viewerWsUrl: phoneSession0?.viewerWsUrl ?? null,
   };
   let camSubTab: CameraSourceMode = settings0.cameraSourceMode || 'system';
   let usbDevices: UsbAndroidDevicesResult | null = null;
@@ -366,7 +368,13 @@ async function bootstrapDashboard(): Promise<void> {
           onSessionChanged: (nextSession) => {
             phoneSession = nextSession;
             if (!nextSession) {
-              phoneStatus = { connected: false, mode: null, deviceLabel: null };
+              phoneStatus = {
+                connected: false,
+                mode: null,
+                deviceLabel: null,
+                nativeStream: false,
+                viewerWsUrl: null,
+              };
             }
             renderApp();
           },
