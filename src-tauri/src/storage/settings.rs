@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,33 +436,29 @@ pub(crate) fn write_utf8_atomically(
         return Err(format!("Unable to write temporary file: {err}"));
     }
 
-    if let Err(first_err) = fs::rename(&temp_path, target_path) {
-        // Windows `MoveFile` fails if destination already exists; remove and retry cleanly.
-        if target_path.exists() {
-            if let Err(rm_err) = fs::remove_file(target_path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!(
-                    "Unable to replace existing file {} ({first_err}; remove failed: {rm_err})",
-                    target_path.display()
-                ));
+    // Rust's `std::fs::rename` on Windows already replaces an existing destination atomically.
+    // Transient sharing locks (e.g. Defender or search indexer) can briefly fail the rename;
+    // retry a few times without ever deleting `target_path` so existing data is never lost.
+    const MAX_ATTEMPTS: usize = 4;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match fs::rename(&temp_path, target_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(15 * (1u64 << attempt)));
+                }
             }
-            if let Err(retry_err) = fs::rename(&temp_path, target_path) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(format!(
-                    "Unable to rename temporary file to {}: {retry_err}",
-                    target_path.display()
-                ));
-            }
-        } else {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!(
-                "Unable to move temporary file to {}: {first_err}",
-                target_path.display()
-            ));
         }
     }
 
-    Ok(())
+    let _ = fs::remove_file(&temp_path);
+    let err = last_err.expect("at least one rename attempt ran");
+    Err(format!(
+        "Unable to atomically replace {}: {err}",
+        target_path.display()
+    ))
 }
 
 #[cfg(test)]
@@ -688,6 +686,31 @@ mod tests {
         assert_eq!(reloaded.presenter_label, "Dr. Amina");
         assert!((reloaded.edge_pill_opacity - 1.0).abs() < 1e-5);
         assert_eq!(reloaded.app_lock_pin_hash, "abc$123");
+
+        // Second save atomically replaces existing settings.json cleanly
+        updated.presenter_label = "Ustadh Tariq".to_string();
+        store.save(&updated).expect("overwrite settings atomically");
+        assert_eq!(store.load().presenter_label, "Ustadh Tariq");
+
+        // Failed rename leaves target untouched and cleans up temp files
+        let dir_target = tmp.0.join("protected-target");
+        fs::create_dir(&dir_target).expect("create blocking directory target");
+        let err = write_utf8_atomically(&tmp.0, &dir_target, "settings", "{\"test\":true}")
+            .expect_err("rename over directory must fail");
+        assert!(err.contains("Unable to atomically replace"));
+        assert!(dir_target.is_dir(), "target must remain untouched on error");
+        let leftover_tmps: Vec<_> = fs::read_dir(&tmp.0)
+            .expect("read tmp dir")
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| ext == "tmp")
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp files must be cleaned up");
 
         // Corrupt JSON falls back cleanly to defaults
         fs::write(tmp.0.join("settings.json"), "{not-valid-json").expect("write corrupt json");
