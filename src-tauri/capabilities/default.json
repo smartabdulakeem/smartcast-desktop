@@ -4,6 +4,10 @@
   "description": "Default capability for SmartCast Desktop main, viewer-stage, and presenter-hud windows",
   "windows": ["main", "viewer-stage", "presenter-hud"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:event:default",
+    "core:event:allow-emit",
+    "core:event:allow-listen",
+    "core:window:default"
   ]
 }

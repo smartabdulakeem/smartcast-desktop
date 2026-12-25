@@ -768,6 +768,44 @@ fn send_webrtc_signal(
     state.phone_cam_manager.send_signal_to_phone(payload)
 }
 
+#[tauri::command]
+fn open_dashboard(app: AppHandle) -> Result<(), String> {
+    win32::ensure_main_window(&app)
+}
+
+fn validate_external_https_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() || trimmed.len() > 512
+    {
+        return Err("Only valid https:// URLs are permitted.".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | '`' | '|' | ';' | '^' | '$')
+    }) {
+        return Err("URL contains unsupported characters.".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let safe_url = validate_external_https_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(safe_url)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = safe_url;
+    }
+    Ok(())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(AppState::from_default_dirs())
@@ -842,6 +880,8 @@ pub fn run() {
             stop_phone_usb_bridge,
             get_phone_bridge_status,
             send_webrtc_signal,
+            open_dashboard,
+            open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SmartCast Desktop");
