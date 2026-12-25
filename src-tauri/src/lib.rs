@@ -1,5 +1,6 @@
 pub mod security;
 pub mod storage;
+pub mod win32;
 
 use crate::security::legal::{
     get_legal_documents, hash_pin, verify_pin, LegalInfo, CURRENT_POLICY_VERSION,
@@ -11,21 +12,41 @@ use crate::security::license::{
 };
 use crate::storage::decks::{CalloutDeck, DeckStore};
 use crate::storage::settings::{AppSettings, SettingsStore};
+use crate::win32::affinity::AffinityStatus;
+use crate::win32::hit_test::{apply_overlay_styles, HitTestRouter, ScreenRect};
+use crate::win32::hotkeys::{default_hotkey_bindings, HotkeyBinding};
+use crate::win32::monitors::{
+    enumerate_capturable_windows, enumerate_monitors, MonitorInfo, WindowTargetInfo,
+};
+use crate::win32::{OverlayArmResult, OverlayManager};
 use chrono::Utc;
-use std::sync::Mutex;
-use tauri::State;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
 pub struct AppState {
     pub settings_store: Mutex<SettingsStore>,
     pub deck_store: Mutex<DeckStore>,
+    pub overlay_manager: Mutex<OverlayManager>,
+    pub hit_test_router: Arc<Mutex<HitTestRouter>>,
+    pub overlay_armed: Arc<AtomicBool>,
+    pub hud_hwnd: Arc<AtomicIsize>,
 }
 
 impl AppState {
     pub fn from_default_dirs() -> Self {
         let root = storage::default_app_data_dir();
+        let overlay = OverlayManager::new();
+        let hit_test_router = overlay.router_handle();
+        let overlay_armed = overlay.armed_flag();
+        let hud_hwnd = overlay.hud_hwnd_handle();
         Self {
             settings_store: Mutex::new(SettingsStore::new(root.clone())),
             deck_store: Mutex::new(DeckStore::new(root.join("decks"))),
+            overlay_manager: Mutex::new(overlay),
+            hit_test_router,
+            overlay_armed,
+            hud_hwnd,
         }
     }
 }
@@ -404,9 +425,147 @@ fn clear_app_pin(state: State<'_, AppState>) -> Result<AppSettings, String> {
     Ok(settings)
 }
 
+#[tauri::command]
+async fn arm_overlay(
+    monitor_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OverlayArmResult, String> {
+    let mut overlay = state
+        .overlay_manager
+        .lock()
+        .map_err(|_| "Overlay manager lock poisoned".to_string())?;
+    overlay.arm(&app, monitor_id)
+}
+
+#[tauri::command]
+async fn disarm_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let mut overlay = state
+        .overlay_manager
+        .lock()
+        .map_err(|_| "Overlay manager lock poisoned".to_string())?;
+    overlay.disarm(&app)
+}
+
+#[tauri::command]
+fn is_overlay_armed(state: State<'_, AppState>) -> bool {
+    state.overlay_armed.load(Ordering::Acquire)
+}
+
+#[tauri::command]
+fn update_hud_hit_rects(
+    rects: Vec<ScreenRect>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut router = state
+        .hit_test_router
+        .lock()
+        .map_err(|_| "HitTestRouter lock poisoned".to_string())?;
+    router.update_hud_rects(rects);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_stage_interactive_rects(
+    rects: Vec<ScreenRect>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut router = state
+        .hit_test_router
+        .lock()
+        .map_err(|_| "HitTestRouter lock poisoned".to_string())?;
+    router.update_stage_interactive_rects(rects);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_draw_mode(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let mut router = state
+        .hit_test_router
+        .lock()
+        .map_err(|_| "HitTestRouter lock poisoned".to_string())?;
+    router.set_draw_mode(enabled);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_live_writer_focus(
+    focused: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    {
+        let mut router = state
+            .hit_test_router
+            .lock()
+            .map_err(|_| "HitTestRouter lock poisoned".to_string())?;
+        router.set_live_writer_focused(focused);
+    }
+
+    // Immediately unlock HUD activation & focus before returning so `input.focus()` works
+    // without waiting for the next 16 ms hit-test poll tick.
+    let hud_hwnd = state.hud_hwnd.load(Ordering::Acquire);
+    if focused && hud_hwnd != 0 {
+        let _ = apply_overlay_styles(hud_hwnd, false, true);
+        if let Some(hud) = app.get_webview_window(win32::PRESENTER_HUD_LABEL) {
+            let _ = hud.set_focus();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_monitors() -> Vec<MonitorInfo> {
+    enumerate_monitors()
+}
+
+#[tauri::command]
+fn list_windows() -> Vec<WindowTargetInfo> {
+    enumerate_capturable_windows(std::process::id())
+}
+
+#[tauri::command]
+fn get_affinity_status(state: State<'_, AppState>) -> Result<AffinityStatus, String> {
+    let overlay = state
+        .overlay_manager
+        .lock()
+        .map_err(|_| "Overlay manager lock poisoned".to_string())?;
+    Ok(overlay.affinity_status())
+}
+
+#[tauri::command]
+fn get_default_hotkeys() -> Vec<HotkeyBinding> {
+    default_hotkey_bindings()
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(AppState::from_default_dirs())
+        .setup(|app| {
+            win32::setup_system_tray(app.handle())
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == win32::MAIN_WINDOW_LABEL {
+                if let WindowEvent::CloseRequested { .. } = event {
+                    // RAM discipline: when overlay is armed, allow `main` Dashboard to destroy cleanly
+                    // so its WebView2 RAM is freed while SmartCast stays alive in the System Tray
+                    // (recreated lazily via Tray "Open Dashboard" or `Ctrl+Shift+M`).
+                    let armed = window
+                        .try_state::<AppState>()
+                        .map(|s| s.overlay_armed.load(Ordering::Acquire))
+                        .unwrap_or(false);
+                    if !armed {
+                        if let Some(state) = window.try_state::<AppState>() {
+                            if let Ok(mut overlay) = state.overlay_manager.lock() {
+                                let _ = overlay.disarm(window.app_handle());
+                            }
+                        }
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
@@ -424,9 +583,36 @@ pub fn run() {
             set_app_pin,
             verify_app_pin,
             clear_app_pin,
+            arm_overlay,
+            disarm_overlay,
+            is_overlay_armed,
+            update_hud_hit_rects,
+            update_stage_interactive_rects,
+            set_draw_mode,
+            set_live_writer_focus,
+            list_monitors,
+            list_windows,
+            get_affinity_status,
+            get_default_hotkeys,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SmartCast Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building SmartCast Desktop");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            // Keep tray + armed overlay alive if `main` was closed to save RAM (code is None).
+            // Explicit exit via Tray "Quit SmartCast" sets code = Some(0) and exits cleanly.
+            if code.is_none() {
+                let armed = app_handle
+                    .try_state::<AppState>()
+                    .map(|s| s.overlay_armed.load(Ordering::Acquire))
+                    .unwrap_or(false);
+                if armed {
+                    api.prevent_exit();
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
