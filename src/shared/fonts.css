@@ -1,0 +1,57 @@
+/* Bundled SIL OFL Arabic & Quranic Typography (100% Offline) */
+
+@font-face {
+  font-family: 'Amiri Quran';
+  src: url('../assets/fonts/amiri_quran.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Amiri';
+  src: url('../assets/fonts/amiri_regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Amiri';
+  src: url('../assets/fonts/amiri_bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Amiri Bold';
+  src: url('../assets/fonts/amiri_bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Scheherazade New';
+  src: url('../assets/fonts/scheherazade_new_regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Scheherazade New';
+  src: url('../assets/fonts/scheherazade_new_bold.ttf') format('truetype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-ui: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-mono: 'Cascadia Code', 'Consolas', ui-monospace, monospace;
+  --font-amiri-quran: 'Amiri Quran', 'Amiri', serif;
+  --font-amiri-bold: 'Amiri Bold', 'Amiri', serif;
+  --font-scheherazade: 'Scheherazade New', 'Amiri', serif;
+}

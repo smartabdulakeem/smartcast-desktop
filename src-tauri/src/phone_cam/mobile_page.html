@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B1020" />
+  <title>SmartCast Phone Camera</title>
+  <style>
+    :root {
+      --bg: #0B1020;
+      --surface: rgba(15, 23, 42, 0.84);
+      --surface-border: rgba(148, 163, 184, 0.22);
+      --text: #F8FAFC;
+      --muted: #94A3B8;
+      --accent: #6366F1;
+      --accent-soft: rgba(99, 102, 241, 0.24);
+      --ok: #10B981;
+      --warn: #F59E0B;
+      --danger: #EF4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      user-select: none;
+    }
+
+    .stage {
+      position: fixed;
+      inset: 0;
+      background: #020617;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    video#preview {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: #020617;
+      transition: transform 0.2s ease;
+    }
+
+    video#preview.mirrored {
+      transform: scaleX(-1);
+    }
+
+    .top-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      padding: calc(env(safe-area-inset-top, 12px) + 12px) 16px 14px;
+      background: linear-gradient(180deg, rgba(2, 6, 23, 0.88) 0%, rgba(2, 6, 23, 0) 100%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      z-index: 20;
+      pointer-events: none;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.01em;
+    }
+
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #6366F1, #8B5CF6);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 800;
+      color: #FFFFFF;
+      box-shadow: 0 4px 12px rgba(99, 102, 241, 0.35);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--surface-border);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 8px var(--warn);
+    }
+
+    .status-pill.live .status-dot {
+      background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+
+    .status-pill.error .status-dot {
+      background: var(--danger);
+      box-shadow: 0 0 10px var(--danger);
+    }
+
+    .meta-strip {
+      position: fixed;
+      top: calc(env(safe-area-inset-top, 12px) + 56px);
+      left: 16px;
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      font-size: 11px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    .controls {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 16px 16px calc(env(safe-area-inset-bottom, 16px) + 18px);
+      background: linear-gradient(0deg, rgba(2, 6, 23, 0.94) 0%, rgba(2, 6, 23, 0.55) 70%, rgba(2, 6, 23, 0) 100%);
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .control-row {
+      width: 100%;
+      max-width: 440px;
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .ctrl-btn {
+      appearance: none;
+      border: 1px solid var(--surface-border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 14px;
+      padding: 12px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+    }
+
+    .ctrl-btn:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    .ctrl-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(129, 140, 248, 0.72);
+      color: #FFFFFF;
+    }
+
+    .ctrl-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .ctrl-icon {
+      font-size: 18px;
+      line-height: 1;
+    }
+
+    .hint-line {
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      max-width: 420px;
+    }
+
+    .notice-card {
+      position: fixed;
+      inset: 0;
+      z-index: 40;
+      background: rgba(2, 6, 23, 0.92);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+
+    .notice-card.visible {
+      display: flex;
+    }
+
+    .notice-inner {
+      width: 100%;
+      max-width: 360px;
+      background: #111827;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 18px;
+      padding: 22px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+
+    .notice-inner h2 {
+      margin: 0 0 8px;
+      font-size: 17px;
+      color: #F8FAFC;
+    }
+
+    .notice-inner p {
+      margin: 0 0 18px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #CBD5E1;
+    }
+
+    .primary-btn {
+      appearance: none;
+      border: none;
+      border-radius: 12px;
+      padding: 12px 18px;
+      width: 100%;
+      background: linear-gradient(135deg, #6366F1, #4F46E5);
+      color: #FFFFFF;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .dim-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: #000000;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      cursor: pointer;
+    }
+
+    .dim-overlay.visible {
+      display: flex;
+    }
+
+    .dim-overlay .dim-badge {
+      color: rgba(148, 163, 184, 0.36);
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+
+    .dim-overlay .dim-sub {
+      margin-top: 8px;
+      color: rgba(148, 163, 184, 0.24);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <video id="preview" class="mirrored" autoplay playsinline muted></video>
+  </div>
+
+  <header class="top-bar">
+    <div class="brand">
+      <span class="brand-mark">S</span>
+      <span>SmartCast Cam</span>
+    </div>
+    <div id="statusPill" class="status-pill">
+      <span class="status-dot"></span>
+      <span id="statusText">Starting camera…</span>
+    </div>
+  </header>
+
+  <div id="metaStrip" class="meta-strip">720p · Front Lens · Local Bridge</div>
+
+  <section class="controls">
+    <div class="control-row">
+      <button id="btnFlip" class="ctrl-btn" type="button" title="Switch Front / Back Camera">
+        <span class="ctrl-icon">&#8635;</span>
+        <span id="labelFlip">Front</span>
+      </button>
+      <button id="btnQuality" class="ctrl-btn" type="button" title="Toggle 720p / 1080p">
+        <span class="ctrl-icon">&#9635;</span>
+        <span id="labelQuality">720p</span>
+      </button>
+      <button id="btnTorch" class="ctrl-btn" type="button" title="Toggle Camera Flashlight" disabled>
+        <span class="ctrl-icon">&#9889;</span>
+        <span id="labelTorch">Torch</span>
+      </button>
+      <button id="btnDim" class="ctrl-btn" type="button" title="Dim Screen to Save Battery">
+        <span class="ctrl-icon">&#9789;</span>
+        <span>Dim</span>
+      </button>
+    </div>
+    <div id="hintLine" class="hint-line">Private LAN / USB local WebRTC bridge · Zero cloud upload</div>
+  </section>
+
+  <div id="noticeCard" class="notice-card">
+    <div class="notice-inner">
+      <h2 id="noticeTitle">Camera Access Required</h2>
+      <p id="noticeBody">Allow camera access so SmartCast Desktop can display your phone camera live.</p>
+      <button id="noticeAction" class="primary-btn" type="button">Enable Camera</button>
+    </div>
+  </div>
+
+  <div id="dimOverlay" class="dim-overlay" role="button" tabindex="0" aria-label="Tap to wake screen">
+    <div class="dim-badge">SMARTCAST LIVE</div>
+    <div class="dim-sub">Power-save screen dim · Tap anywhere to wake</div>
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('token') || '';
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const bridgeLabel = window.location.protocol === 'https:' ? 'Wi-Fi TLS' : 'USB Local';
+      const wsUrl = `${wsProto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+
+      const previewEl = document.getElementById('preview');
+      const statusPill = document.getElementById('statusPill');
+      const statusText = document.getElementById('statusText');
+      const metaStrip = document.getElementById('metaStrip');
+      const btnFlip = document.getElementById('btnFlip');
+      const labelFlip = document.getElementById('labelFlip');
+      const btnQuality = document.getElementById('btnQuality');
+      const labelQuality = document.getElementById('labelQuality');
+      const btnTorch = document.getElementById('btnTorch');
+      const labelTorch = document.getElementById('labelTorch');
+      const btnDim = document.getElementById('btnDim');
+      const dimOverlay = document.getElementById('dimOverlay');
+      const noticeCard = document.getElementById('noticeCard');
+      const noticeTitle = document.getElementById('noticeTitle');
+      const noticeBody = document.getElementById('noticeBody');
+      const noticeAction = document.getElementById('noticeAction');
+
+      let facingMode = 'user';
+      let quality = '720p';
+      let torchOn = false;
+      let torchSupported = false;
+      let localStream = null;
+      let ws = null;
+      let pc = null;
+      let pendingRemoteIce = [];
+      let reconnectTimer = null;
+      let reconnectAttempt = 0;
+      let tokenExpired = false;
+      let wakeLockSentinel = null;
+
+      function setStatus(kind, text) {
+        statusPill.classList.remove('live', 'error');
+        if (kind === 'live') statusPill.classList.add('live');
+        if (kind === 'error') statusPill.classList.add('error');
+        statusText.textContent = text;
+      }
+
+      function showNotice(title, body, buttonText, onClick) {
+        noticeTitle.textContent = title;
+        noticeBody.textContent = body;
+        noticeAction.textContent = buttonText || 'Retry';
+        noticeAction.onclick = onClick || (() => { hideNotice(); init(); });
+        noticeCard.classList.add('visible');
+      }
+
+      function hideNotice() {
+        noticeCard.classList.remove('visible');
+      }
+
+      function updateMetaStrip() {
+        const lens = facingMode === 'user' ? 'Front Lens' : 'Back Lens';
+        metaStrip.textContent = `${quality} · ${lens} · ${bridgeLabel}`;
+        labelFlip.textContent = facingMode === 'user' ? 'Front' : 'Back';
+        labelQuality.textContent = quality;
+        btnQuality.classList.toggle('active', quality === '1080p');
+        previewEl.classList.toggle('mirrored', facingMode === 'user');
+      }
+
+      function getCurrentVideoTrack() {
+        if (!localStream) return null;
+        const tracks = localStream.getVideoTracks();
+        return tracks.length > 0 ? tracks[0] : null;
+      }
+
+      function refreshTorchCapability() {
+        const track = getCurrentVideoTrack();
+        torchSupported = false;
+        torchOn = false;
+        if (track && typeof track.getCapabilities === 'function') {
+          try {
+            const caps = track.getCapabilities();
+            torchSupported = Boolean(caps && caps.torch);
+          } catch (_) {
+            torchSupported = false;
+          }
+        }
+        btnTorch.disabled = !torchSupported;
+        btnTorch.classList.remove('active');
+        labelTorch.textContent = torchSupported ? 'Torch' : 'No Flash';
+      }
+
+      async function requestWakeLock() {
+        if (!('wakeLock' in navigator) || wakeLockSentinel) return;
+        try {
+          wakeLockSentinel = await navigator.wakeLock.request('screen');
+          wakeLockSentinel.addEventListener('release', () => {
+            wakeLockSentinel = null;
+          });
+        } catch (_) {
+          // Wake Lock may be unavailable on some mobile browsers.
+        }
+      }
+
+      function buildConstraints() {
+        const is1080 = quality === '1080p';
+        return {
+          audio: false,
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: is1080 ? 1920 : 1280 },
+            height: { ideal: is1080 ? 1080 : 720 },
+            frameRate: { ideal: 30, max: 30 }
+          }
+        };
+      }
+
+      async function startCamera() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setStatus('error', 'Camera API blocked');
+          showNotice(
+            'Secure Context Required',
+            'Your mobile browser requires HTTPS (Wi-Fi QR) or localhost (USB Bridge) to access the camera.',
+            'Reload Page',
+            () => window.location.reload()
+          );
+          return false;
+        }
+
+        // Release existing camera first: many Android Camera2 HALs cannot open front & back simultaneously.
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+          localStream = null;
+          previewEl.srcObject = null;
+        }
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(buildConstraints());
+          localStream = stream;
+          previewEl.srcObject = stream;
+          try {
+            await previewEl.play();
+          } catch (_) {
+            // Autoplay muted playsinline will resume immediately on interaction.
+          }
+
+          updateMetaStrip();
+          refreshTorchCapability();
+          hideNotice();
+
+          const newTrack = getCurrentVideoTrack();
+          if (pc && newTrack) {
+            const videoTransceiver = pc.getTransceivers().find(
+              (t) =>
+                (t.sender && t.sender.track && t.sender.track.kind === 'video') ||
+                (t.receiver && t.receiver.track && t.receiver.track.kind === 'video')
+            );
+            if (videoTransceiver && videoTransceiver.sender) {
+              await videoTransceiver.sender.replaceTrack(newTrack);
+            } else {
+              pc.addTrack(newTrack, localStream);
+              await createAndSendOffer();
+            }
+          }
+
+          sendMeta();
+          return true;
+        } catch (err) {
+          setStatus('error', 'Camera denied');
+          showNotice(
+            'Camera Permission Needed',
+            `SmartCast could not open the camera (${err && err.name ? err.name : 'permission denied'}). Tap below to retry.`,
+            'Allow Camera',
+            () => { hideNotice(); init(); }
+          );
+          return false;
+        }
+      }
+
+      function wsSend(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      function sendMeta() {
+        const track = getCurrentVideoTrack();
+        const settings = track && typeof track.getSettings === 'function' ? track.getSettings() : {};
+        const ua = navigator.userAgent || '';
+        const modelMatch = ua.match(/Android [^;]+;\s*([^)]+)\)/);
+        const deviceLabel = (modelMatch && modelMatch[1] ? modelMatch[1].trim() : null)
+          || (track && track.label ? track.label : 'Mobile Phone Camera');
+        wsSend({
+          type: 'meta',
+          deviceLabel,
+          facingMode,
+          quality,
+          width: settings.width || (quality === '1080p' ? 1920 : 1280),
+          height: settings.height || (quality === '1080p' ? 1080 : 720)
+        });
+      }
+
+      function closePeerConnection() {
+        if (pc) {
+          try { pc.onicecandidate = null; } catch (_) {}
+          try { pc.onconnectionstatechange = null; } catch (_) {}
+          try { pc.close(); } catch (_) {}
+          pc = null;
+        }
+        pendingRemoteIce = [];
+      }
+
+      function ensurePeerConnection() {
+        closePeerConnection();
+        // Local LAN / USB loopback WebRTC: empty iceServers keeps all media strictly local.
+        pc = new RTCPeerConnection({ iceServers: [] });
+
+        if (localStream) {
+          localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+        }
+
+        pc.onicecandidate = (event) => {
+          if (event.candidate) {
+            wsSend({
+              type: 'ice',
+              candidate: event.candidate.toJSON ? event.candidate.toJSON() : event.candidate
+            });
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (!pc) return;
+          const st = pc.connectionState;
+          if (st === 'connected') {
+            setStatus('live', 'Live on SmartCast');
+          } else if (st === 'connecting') {
+            setStatus('warn', 'Negotiating video…');
+          } else if (st === 'disconnected' || st === 'failed') {
+            setStatus('warn', 'Waiting for SmartCast…');
+          }
+        };
+
+        return pc;
+      }
+
+      async function createAndSendOffer() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const peer = ensurePeerConnection();
+        try {
+          const offer = await peer.createOffer({
+            offerToReceiveAudio: false,
+            offerToReceiveVideo: false
+          });
+          await peer.setLocalDescription(offer);
+          wsSend({
+            type: 'offer',
+            sdp: peer.localDescription.sdp
+          });
+          setStatus('warn', 'Connected · Waiting for PC');
+        } catch (err) {
+          setStatus('error', 'Offer failed');
+        }
+      }
+
+      async function flushPendingIce() {
+        if (!pc || !pc.remoteDescription) return;
+        while (pendingRemoteIce.length > 0) {
+          const cand = pendingRemoteIce.shift();
+          try {
+            await pc.addIceCandidate(cand);
+          } catch (_) {
+            // Ignore stale ICE candidates from prior renegotiations.
+          }
+        }
+      }
+
+      async function handleServerSignal(msg) {
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'answer' && typeof msg.sdp === 'string') {
+          if (!pc) return;
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: msg.sdp }));
+            await flushPendingIce();
+          } catch (_) {
+            setStatus('warn', 'Retrying WebRTC…');
+            setTimeout(() => createAndSendOffer(), 500);
+          }
+        } else if (msg.type === 'ice' && msg.candidate) {
+          if (pc && pc.remoteDescription) {
+            try {
+              await pc.addIceCandidate(msg.candidate);
+            } catch (_) {}
+          } else {
+            pendingRemoteIce.push(msg.candidate);
+          }
+        } else if (msg.type === 'request_offer') {
+          await createAndSendOffer();
+        }
+      }
+
+      function scheduleReconnect() {
+        if (tokenExpired) return;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectAttempt += 1;
+        const delayMs = Math.min(4000, 500 * reconnectAttempt);
+        setStatus('warn', 'Reconnecting…');
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectWebSocket();
+        }, delayMs);
+      }
+
+      function connectWebSocket() {
+        if (tokenExpired) return;
+        if (!token) {
+          setStatus('error', 'Missing token');
+          showNotice(
+            'Pairing Token Missing',
+            'Scan the QR code in SmartCast Desktop again to pair your phone camera.',
+            'Reload',
+            () => window.location.reload()
+          );
+          return;
+        }
+
+        if (ws) {
+          try { ws.onclose = null; ws.close(); } catch (_) {}
+          ws = null;
+        }
+
+        setStatus('warn', 'Connecting to PC…');
+        try {
+          ws = new WebSocket(wsUrl);
+        } catch (_) {
+          scheduleReconnect();
+          return;
+        }
+
+        ws.onopen = async () => {
+          reconnectAttempt = 0;
+          setStatus('warn', 'Paired · Starting stream…');
+          sendMeta();
+          wsSend({ type: 'ready' });
+          await createAndSendOffer();
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            handleServerSignal(payload);
+          } catch (_) {}
+        };
+
+        ws.onerror = () => {
+          // Close handler will trigger reconnect or expired state.
+        };
+
+        ws.onclose = (event) => {
+          closePeerConnection();
+          if (event && (event.code === 4001 || event.code === 1008)) {
+            tokenExpired = true;
+            if (localStream) {
+              localStream.getTracks().forEach((t) => t.stop());
+              localStream = null;
+              previewEl.srcObject = null;
+            }
+            setStatus('error', 'Session expired');
+            showNotice(
+              'Pairing Code Rotated',
+              'This SmartCast camera link was disconnected or rotated on your PC. Scan the new QR code to reconnect.',
+              'Close',
+              () => hideNotice()
+            );
+            return;
+          }
+          scheduleReconnect();
+        };
+      }
+
+      btnFlip.addEventListener('click', async () => {
+        facingMode = facingMode === 'user' ? 'environment' : 'user';
+        await startCamera();
+      });
+
+      btnQuality.addEventListener('click', async () => {
+        quality = quality === '720p' ? '1080p' : '720p';
+        await startCamera();
+      });
+
+      btnTorch.addEventListener('click', async () => {
+        if (!torchSupported) return;
+        const track = getCurrentVideoTrack();
+        if (!track) return;
+        const next = !torchOn;
+        try {
+          await track.applyConstraints({ advanced: [{ torch: next }] });
+          torchOn = next;
+          btnTorch.classList.toggle('active', torchOn);
+          labelTorch.textContent = torchOn ? 'Torch On' : 'Torch';
+        } catch (_) {
+          torchSupported = false;
+          btnTorch.disabled = true;
+          btnTorch.classList.remove('active');
+          labelTorch.textContent = 'No Flash';
+        }
+      });
+
+      btnDim.addEventListener('click', () => {
+        dimOverlay.classList.add('visible');
+        requestWakeLock();
+      });
+
+      dimOverlay.addEventListener('click', () => {
+        dimOverlay.classList.remove('visible');
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          requestWakeLock();
+        }
+      });
+
+      window.addEventListener('beforeunload', () => {
+        closePeerConnection();
+        if (ws) {
+          try { ws.close(); } catch (_) {}
+        }
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+        }
+      });
+
+      async function init() {
+        updateMetaStrip();
+        requestWakeLock();
+        const ok = await startCamera();
+        if (ok) {
+          connectWebSocket();
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,78 @@
+.stage-annotation-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.stage-callout-host {
+  position: fixed;
+  z-index: 25;
+  cursor: grab;
+  pointer-events: auto;
+}
+
+.stage-callout-host:active {
+  cursor: grabbing;
+}
+
+.stage-camera-shell {
+  position: fixed;
+  z-index: 20;
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.stage-camera-shell:active {
+  cursor: grabbing;
+}
+
+.stage-camera-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #020617;
+  transition: border-radius 0.18s ease;
+}
+
+.stage-camera-video,
+.stage-camera-ai-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.stage-camera-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.88);
+}
+
+.stage-camera-label {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: rgba(10, 15, 30, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
