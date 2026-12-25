@@ -6,7 +6,7 @@ pub mod monitors;
 use crate::win32::affinity::{apply_exclude_from_capture, AffinityStatus};
 use crate::win32::hit_test::{
     apply_overlay_styles, enforce_overlay_z_order, get_cursor_pos, set_window_physical_bounds,
-    HitTestRouter, PassthroughDecision, PhysicalRect, ScreenRect,
+    should_apply_overlay_decision, HitTestRouter, PassthroughDecision, PhysicalRect, ScreenRect,
 };
 use crate::win32::hotkeys::{default_hotkey_bindings, HotkeyAction, HotkeyManager};
 use crate::win32::monitors::{enumerate_monitors, MonitorInfo};
@@ -69,10 +69,11 @@ pub struct OverlayManager {
     router: Arc<Mutex<HitTestRouter>>,
     armed: Arc<AtomicBool>,
     hud_hwnd: Arc<AtomicIsize>,
+    hit_test_resync: Arc<AtomicBool>,
+    affinity_status: Arc<Mutex<AffinityStatus>>,
     hit_test_stop: Arc<AtomicBool>,
     hit_test_thread: Option<JoinHandle<()>>,
     hotkey_manager: Option<HotkeyManager>,
-    affinity_status: AffinityStatus,
     active_monitor: Option<MonitorInfo>,
 }
 
@@ -88,12 +89,13 @@ impl OverlayManager {
             router: Arc::new(Mutex::new(HitTestRouter::new())),
             armed: Arc::new(AtomicBool::new(false)),
             hud_hwnd: Arc::new(AtomicIsize::new(0)),
+            hit_test_resync: Arc::new(AtomicBool::new(false)),
+            affinity_status: Arc::new(Mutex::new(AffinityStatus::FallbackAutoHide {
+                reason: "Overlay is not armed yet".to_string(),
+            })),
             hit_test_stop: Arc::new(AtomicBool::new(false)),
             hit_test_thread: None,
             hotkey_manager: None,
-            affinity_status: AffinityStatus::FallbackAutoHide {
-                reason: "Overlay is not armed yet".to_string(),
-            },
             active_monitor: None,
         }
     }
@@ -110,12 +112,25 @@ impl OverlayManager {
         Arc::clone(&self.hud_hwnd)
     }
 
+    pub fn hit_test_resync_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.hit_test_resync)
+    }
+
+    pub fn affinity_status_handle(&self) -> Arc<Mutex<AffinityStatus>> {
+        Arc::clone(&self.affinity_status)
+    }
+
     pub fn is_armed(&self) -> bool {
         self.armed.load(Ordering::Acquire)
     }
 
     pub fn affinity_status(&self) -> AffinityStatus {
-        self.affinity_status.clone()
+        self.affinity_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| AffinityStatus::FallbackAutoHide {
+                reason: "Affinity status lock poisoned".to_string(),
+            })
     }
 
     pub fn update_hud_rects(&self, rects: Vec<ScreenRect>) -> Result<(), String> {
@@ -234,6 +249,8 @@ impl OverlayManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
         let thread_router = Arc::clone(&self.router);
+        let thread_resync = Arc::clone(&self.hit_test_resync);
+        thread_resync.store(false, Ordering::Release);
         let monitor_origin = (target_monitor.x, target_monitor.y);
         let monitor_scale = target_monitor.scale_factor;
 
@@ -257,7 +274,12 @@ impl OverlayManager {
                             .ok();
 
                         if let Some(decision) = decision {
-                            if last_decision != Some(decision) {
+                            let force_resync = thread_resync.swap(false, Ordering::AcqRel);
+                            if should_apply_overlay_decision(
+                                &mut last_decision,
+                                decision,
+                                force_resync,
+                            ) {
                                 let _ = apply_overlay_styles(
                                     hud_hwnd,
                                     decision.hud_transparent,
@@ -268,7 +290,6 @@ impl OverlayManager {
                                     decision.stage_transparent,
                                     false,
                                 );
-                                last_decision = Some(decision);
                             }
                         }
                     }
@@ -311,7 +332,9 @@ impl OverlayManager {
         self.hit_test_stop = stop_flag;
         self.hit_test_thread = Some(hit_test_thread);
         self.hotkey_manager = Some(hotkey_manager);
-        self.affinity_status = affinity_status.clone();
+        if let Ok(mut guard) = self.affinity_status.lock() {
+            *guard = affinity_status.clone();
+        }
         self.active_monitor = Some(target_monitor.clone());
         self.hud_hwnd.store(hud_hwnd, Ordering::Release);
         self.armed.store(true, Ordering::Release);
@@ -364,7 +387,7 @@ impl OverlayManager {
             OverlayStatePayload {
                 armed: false,
                 monitor: None,
-                affinity_status: self.affinity_status.clone(),
+                affinity_status: self.affinity_status(),
             },
         );
 

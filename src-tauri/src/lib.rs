@@ -31,6 +31,8 @@ pub struct AppState {
     pub hit_test_router: Arc<Mutex<HitTestRouter>>,
     pub overlay_armed: Arc<AtomicBool>,
     pub hud_hwnd: Arc<AtomicIsize>,
+    pub hit_test_resync: Arc<AtomicBool>,
+    pub affinity_status: Arc<Mutex<AffinityStatus>>,
 }
 
 impl AppState {
@@ -40,6 +42,8 @@ impl AppState {
         let hit_test_router = overlay.router_handle();
         let overlay_armed = overlay.armed_flag();
         let hud_hwnd = overlay.hud_hwnd_handle();
+        let hit_test_resync = overlay.hit_test_resync_handle();
+        let affinity_status = overlay.affinity_status_handle();
         Self {
             settings_store: Mutex::new(SettingsStore::new(root.clone())),
             deck_store: Mutex::new(DeckStore::new(root.join("decks"))),
@@ -47,6 +51,8 @@ impl AppState {
             hit_test_router,
             overlay_armed,
             hud_hwnd,
+            hit_test_resync,
+            affinity_status,
         }
     }
 }
@@ -511,6 +517,10 @@ fn set_live_writer_focus(
             let _ = hud.set_focus();
         }
     }
+
+    // Signal the 60 Hz hit-test loop AFTER any out-of-band HWND mutation so the next tick
+    // always resyncs styles even if a rapid true -> false toggle matches `last_decision`.
+    state.hit_test_resync.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -526,11 +536,11 @@ fn list_windows() -> Vec<WindowTargetInfo> {
 
 #[tauri::command]
 fn get_affinity_status(state: State<'_, AppState>) -> Result<AffinityStatus, String> {
-    let overlay = state
-        .overlay_manager
+    let status = state
+        .affinity_status
         .lock()
-        .map_err(|_| "Overlay manager lock poisoned".to_string())?;
-    Ok(overlay.affinity_status())
+        .map_err(|_| "Affinity status lock poisoned".to_string())?;
+    Ok(status.clone())
 }
 
 #[tauri::command]
@@ -549,16 +559,18 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == win32::MAIN_WINDOW_LABEL {
                 if let WindowEvent::CloseRequested { .. } = event {
-                    // RAM discipline: when overlay is armed, allow `main` Dashboard to destroy cleanly
-                    // so its WebView2 RAM is freed while SmartCast stays alive in the System Tray
-                    // (recreated lazily via Tray "Open Dashboard" or `Ctrl+Shift+M`).
+                    // RAM discipline: when overlay is armed, allow `main` Dashboard to destroy
+                    // cleanly so its WebView2 RAM is freed while SmartCast stays alive in the
+                    // System Tray (recreated lazily via Tray "Open Dashboard" or `Ctrl+Shift+M`).
+                    // Never acquire blocking `overlay_manager.lock()` on the UI thread here to
+                    // avoid lock-order inversion with `arm_overlay` / tray window creation.
                     let armed = window
                         .try_state::<AppState>()
                         .map(|s| s.overlay_armed.load(Ordering::Acquire))
                         .unwrap_or(false);
                     if !armed {
                         if let Some(state) = window.try_state::<AppState>() {
-                            if let Ok(mut overlay) = state.overlay_manager.lock() {
+                            if let Ok(mut overlay) = state.overlay_manager.try_lock() {
                                 let _ = overlay.disarm(window.app_handle());
                             }
                         }

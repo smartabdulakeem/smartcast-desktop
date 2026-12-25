@@ -174,6 +174,23 @@ impl HitTestRouter {
     }
 }
 
+/// Determines whether the 60 Hz hit-test loop must push styles to the overlay HWNDs.
+///
+/// Returns `true` when the resolved decision changed OR `force_resync` was signaled
+/// (e.g., after `set_live_writer_focus` mutated the HUD HWND directly out-of-band).
+pub fn should_apply_overlay_decision(
+    last_decision: &mut Option<PassthroughDecision>,
+    next: PassthroughDecision,
+    force_resync: bool,
+) -> bool {
+    if force_resync || *last_decision != Some(next) {
+        *last_decision = Some(next);
+        true
+    } else {
+        false
+    }
+}
+
 /// Computes the target Win32 `GWL_EXSTYLE` bitmask for an overlay window.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn compute_overlay_ex_style(
@@ -238,7 +255,8 @@ pub fn apply_overlay_styles(
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER,
         };
 
         let handle = HWND(hwnd as *mut c_void);
@@ -251,7 +269,8 @@ pub fn apply_overlay_styles(
 
         const WS_EX_TOPMOST_BIT: isize = 0x0000_0008;
         let needs_topmost = (current & WS_EX_TOPMOST_BIT) == 0;
-        let mut swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        let mut swp_flags =
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS;
         if !needs_topmost {
             swp_flags |= SWP_NOZORDER;
         }
@@ -271,6 +290,10 @@ pub fn apply_overlay_styles(
 }
 
 /// Moves and resizes a window to exact physical Win32 pixel coordinates without activating it.
+///
+/// Performs a two-step `SetWindowPos` so moving across mixed-DPI monitors first lets Windows/tao
+/// process `WM_DPICHANGED` while hidden, and then locks the exact target physical pixel bounds
+/// before optionally revealing the window.
 pub fn set_window_physical_bounds(
     hwnd: isize,
     rect: PhysicalRect,
@@ -295,11 +318,8 @@ pub fn set_window_physical_bounds(
         } else {
             HWND_NOTOPMOST
         };
-        let mut flags = SWP_NOACTIVATE;
-        if show {
-            flags |= SWP_SHOWWINDOW;
-        }
 
+        // Step 1: move hidden window to target monitor so WM_DPICHANGED settles on the target DPI.
         unsafe {
             SetWindowPos(
                 handle,
@@ -308,10 +328,28 @@ pub fn set_window_physical_bounds(
                 rect.y,
                 rect.width as i32,
                 rect.height as i32,
-                flags,
+                SWP_NOACTIVATE,
             )
         }
-        .map_err(|err| format!("SetWindowPos failed: {err}"))
+        .map_err(|err| format!("SetWindowPos (step 1) failed: {err}"))?;
+
+        // Step 2: re-apply exact physical bounds after WM_DPICHANGED and reveal if requested.
+        let mut final_flags = SWP_NOACTIVATE;
+        if show {
+            final_flags |= SWP_SHOWWINDOW;
+        }
+        unsafe {
+            SetWindowPos(
+                handle,
+                Some(insert_after),
+                rect.x,
+                rect.y,
+                rect.width as i32,
+                rect.height as i32,
+                final_flags,
+            )
+        }
+        .map_err(|err| format!("SetWindowPos (step 2) failed: {err}"))
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -477,5 +515,64 @@ mod tests {
             0,
             "WS_EX_NOACTIVATE must clear when activatable"
         );
+    }
+
+    #[test]
+    fn test_live_writer_rapid_toggle_resync_prevents_clickthrough_freeze() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut router = HitTestRouter::new();
+        router.update_hud_rects(vec![ScreenRect {
+            x: 100.0,
+            y: 100.0,
+            width: 300.0,
+            height: 120.0,
+        }]);
+
+        let resync = AtomicBool::new(false);
+        let mut last_decision: Option<PassthroughDecision> = None;
+
+        // Cursor is outside HUD rects: initial tick applies passthrough styles
+        let idle = router.resolve_window_passthrough(20, 20, (0, 0), 1.0);
+        assert!(idle.hud_transparent && !idle.hud_activatable);
+        assert!(should_apply_overlay_decision(
+            &mut last_decision,
+            idle,
+            resync.swap(false, Ordering::AcqRel),
+        ));
+
+        // Next idle tick with no state change skips redundant Win32 calls
+        assert!(!should_apply_overlay_decision(
+            &mut last_decision,
+            idle,
+            resync.swap(false, Ordering::AcqRel),
+        ));
+
+        // Simulate rapid set_live_writer_focus(true) -> out-of-band HWND mutation ->
+        // set_live_writer_focus(false) before the next 16ms hit-test tick fires.
+        router.set_live_writer_focused(true);
+        resync.store(true, Ordering::Release);
+        router.set_live_writer_focused(false);
+        resync.store(true, Ordering::Release);
+
+        // Resolved decision matches cached `last_decision`, yet `resync` MUST force style re-apply
+        // so the out-of-band non-transparent HUD HWND cannot remain frozen blocking clicks!
+        let after_rapid_toggle = router.resolve_window_passthrough(20, 20, (0, 0), 1.0);
+        assert_eq!(Some(after_rapid_toggle), last_decision);
+        assert!(
+            should_apply_overlay_decision(
+                &mut last_decision,
+                after_rapid_toggle,
+                resync.swap(false, Ordering::AcqRel),
+            ),
+            "resync flag must force re-applying styles even when resolved decision equals last_decision"
+        );
+
+        // Once resync is consumed, steady-state ticks return to skipping redundant writes
+        assert!(!should_apply_overlay_decision(
+            &mut last_decision,
+            after_rapid_toggle,
+            resync.swap(false, Ordering::AcqRel),
+        ));
     }
 }
