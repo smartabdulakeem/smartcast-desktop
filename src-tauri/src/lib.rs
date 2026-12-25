@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod capture;
+pub mod phone_cam;
 pub mod security;
 pub mod storage;
 pub mod win32;
@@ -11,6 +12,8 @@ use crate::capture::{
     resolve_recordings_dir, should_inject_direct_sfx, RecordingController, RecordingStatusPayload,
     StartRecordingRequest,
 };
+use crate::phone_cam::usb_bridge::{find_adb_binary, list_adb_devices};
+use crate::phone_cam::{PhoneCamManager, PhoneSessionInfo, UsbAndroidDevicesResult};
 use crate::security::legal::{
     get_legal_documents, hash_pin, verify_pin, LegalInfo, CURRENT_POLICY_VERSION,
 };
@@ -34,10 +37,12 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
 pub struct AppState {
+    pub app_data_dir: std::path::PathBuf,
     pub settings_store: Mutex<SettingsStore>,
     pub deck_store: Mutex<DeckStore>,
     pub overlay_manager: Mutex<OverlayManager>,
     pub recording_controller: Mutex<RecordingController>,
+    pub phone_cam_manager: PhoneCamManager,
     pub recording_active: Arc<AtomicBool>,
     pub recording_paused: Arc<AtomicBool>,
     pub recording_loopback_active: Arc<AtomicBool>,
@@ -64,10 +69,12 @@ impl AppState {
         let hit_test_resync = overlay.hit_test_resync_handle();
         let affinity_status = overlay.affinity_status_handle();
         Self {
+            app_data_dir: root.clone(),
             settings_store: Mutex::new(SettingsStore::new(root.clone())),
             deck_store: Mutex::new(DeckStore::new(root.join("decks"))),
             overlay_manager: Mutex::new(overlay),
             recording_controller: Mutex::new(recorder),
+            phone_cam_manager: PhoneCamManager::new(),
             recording_active,
             recording_paused,
             recording_loopback_active,
@@ -692,6 +699,75 @@ fn open_recordings_folder(state: State<'_, AppState>) -> Result<String, String> 
     Ok(dir.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+async fn start_phone_wifi_bridge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PhoneSessionInfo, String> {
+    let cert_dir = state.app_data_dir.join("certs");
+    state.phone_cam_manager.start_wifi_https(&app, &cert_dir)
+}
+
+#[tauri::command]
+async fn stop_phone_wifi_bridge(state: State<'_, AppState>) -> Result<(), String> {
+    state.phone_cam_manager.stop();
+    Ok(())
+}
+
+#[tauri::command]
+async fn rotate_phone_bridge_token(
+    state: State<'_, AppState>,
+) -> Result<PhoneSessionInfo, String> {
+    state.phone_cam_manager.rotate_token()
+}
+
+#[tauri::command]
+async fn list_usb_android_devices() -> UsbAndroidDevicesResult {
+    match find_adb_binary() {
+        Some(adb_path) => {
+            let devices = list_adb_devices(&adb_path).unwrap_or_default();
+            UsbAndroidDevicesResult {
+                adb_available: true,
+                adb_path: Some(adb_path.to_string_lossy().to_string()),
+                devices,
+            }
+        }
+        None => UsbAndroidDevicesResult {
+            adb_available: false,
+            adb_path: None,
+            devices: Vec::new(),
+        },
+    }
+}
+
+#[tauri::command]
+async fn start_phone_usb_bridge(
+    serial: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PhoneSessionInfo, String> {
+    state.phone_cam_manager.start_usb_http(&app, serial)
+}
+
+#[tauri::command]
+async fn stop_phone_usb_bridge(state: State<'_, AppState>) -> Result<(), String> {
+    state.phone_cam_manager.stop();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_phone_bridge_status(state: State<'_, AppState>) -> Option<PhoneSessionInfo> {
+    state.phone_cam_manager.status()
+}
+
+#[tauri::command]
+fn send_webrtc_signal(
+    payload: serde_json::Value,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.phone_cam_manager.send_signal_to_phone(payload)
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(AppState::from_default_dirs())
@@ -758,23 +834,43 @@ pub fn run() {
             play_sfx,
             list_audio_devices,
             open_recordings_folder,
+            start_phone_wifi_bridge,
+            stop_phone_wifi_bridge,
+            rotate_phone_bridge_token,
+            list_usb_android_devices,
+            start_phone_usb_bridge,
+            stop_phone_usb_bridge,
+            get_phone_bridge_status,
+            send_webrtc_signal,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SmartCast Desktop");
 
     app.run(|app_handle, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            // Keep tray + armed overlay alive if `main` was closed to save RAM (code is None).
-            // Explicit exit via Tray "Quit SmartCast" sets code = Some(0) and exits cleanly.
-            if code.is_none() {
-                let armed = app_handle
-                    .try_state::<AppState>()
-                    .map(|s| s.overlay_armed.load(Ordering::Acquire))
-                    .unwrap_or(false);
-                if armed {
-                    api.prevent_exit();
+        match event {
+            RunEvent::ExitRequested { api, code, .. } => {
+                // Keep tray + armed overlay alive if `main` was closed to save RAM (code is None).
+                // Explicit exit via Tray "Quit SmartCast" sets code = Some(0) and exits cleanly.
+                if code.is_none() {
+                    let armed = app_handle
+                        .try_state::<AppState>()
+                        .map(|s| s.overlay_armed.load(Ordering::Acquire))
+                        .unwrap_or(false);
+                    if armed {
+                        api.prevent_exit();
+                        return;
+                    }
+                }
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.phone_cam_manager.stop();
                 }
             }
+            RunEvent::Exit => {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.phone_cam_manager.stop();
+                }
+            }
+            _ => {}
         }
     });
 }

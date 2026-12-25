@@ -619,6 +619,7 @@ fn handle_tray_menu_action(app: &AppHandle, action_id: &str) {
         }
         TRAY_MENU_QUIT => {
             if let Some(state) = app.try_state::<crate::AppState>() {
+                state.phone_cam_manager.stop();
                 if let Ok(mut recorder) = state.recording_controller.lock() {
                     recorder.stop_silently();
                 }
