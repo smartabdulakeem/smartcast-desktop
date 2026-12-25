@@ -8,7 +8,8 @@ use crate::audio::mixer::PcmAudioMixer;
 use crate::audio::sfx::synthesize_sfx;
 use crate::audio::wasapi::{list_capture_microphones, play_sfx_local, AudioDeviceInfo};
 use crate::capture::{
-    resolve_recordings_dir, RecordingController, RecordingStatusPayload, StartRecordingRequest,
+    resolve_recordings_dir, should_inject_direct_sfx, RecordingController, RecordingStatusPayload,
+    StartRecordingRequest,
 };
 use crate::security::legal::{
     get_legal_documents, hash_pin, verify_pin, LegalInfo, CURRENT_POLICY_VERSION,
@@ -38,6 +39,8 @@ pub struct AppState {
     pub overlay_manager: Mutex<OverlayManager>,
     pub recording_controller: Mutex<RecordingController>,
     pub recording_active: Arc<AtomicBool>,
+    pub recording_paused: Arc<AtomicBool>,
+    pub recording_loopback_active: Arc<AtomicBool>,
     pub recording_mixer: Arc<PcmAudioMixer>,
     pub hit_test_router: Arc<Mutex<HitTestRouter>>,
     pub overlay_armed: Arc<AtomicBool>,
@@ -52,6 +55,8 @@ impl AppState {
         let overlay = OverlayManager::new();
         let recorder = RecordingController::new();
         let recording_active = recorder.active_flag();
+        let recording_paused = recorder.paused_flag();
+        let recording_loopback_active = recorder.loopback_active_flag();
         let recording_mixer = recorder.mixer_handle();
         let hit_test_router = overlay.router_handle();
         let overlay_armed = overlay.armed_flag();
@@ -64,6 +69,8 @@ impl AppState {
             overlay_manager: Mutex::new(overlay),
             recording_controller: Mutex::new(recorder),
             recording_active,
+            recording_paused,
+            recording_loopback_active,
             recording_mixer,
             hit_test_router,
             overlay_armed,
@@ -634,16 +641,22 @@ fn play_sfx(style: SfxStyle, state: State<'_, AppState>) -> Result<(), String> {
     if samples.is_empty() {
         return Ok(());
     }
-    let (volume, include_in_recording) = {
+    let (volume, include_in_recording, audio_mode) = {
         let store = state
             .settings_store
             .lock()
             .map_err(|_| "Settings store lock poisoned".to_string())?;
         let s = store.load();
-        (s.pop_sfx_volume, s.include_app_sfx_in_recording)
+        (s.pop_sfx_volume, s.include_app_sfx_in_recording, s.audio_mode)
     };
 
-    if include_in_recording && state.recording_active.load(Ordering::Acquire) {
+    if should_inject_direct_sfx(
+        audio_mode,
+        include_in_recording,
+        state.recording_active.load(Ordering::Acquire),
+        state.recording_paused.load(Ordering::Acquire),
+        state.recording_loopback_active.load(Ordering::Acquire),
+    ) {
         state.recording_mixer.enqueue_sfx(samples.clone(), volume);
     }
     play_sfx_local(samples, volume);

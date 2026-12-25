@@ -80,6 +80,47 @@ pub fn build_recording_filename() -> String {
         .to_string()
 }
 
+/// Computes how many `chunk_frames`-sized audio chunks should be written to keep
+/// `audio_samples_written` locked to `PauseOffsetClock::elapsed_active_us` across
+/// startup, pause/resume intervals, and transient CPU stalls.
+pub fn compute_pending_audio_chunks(
+    active_elapsed_us: i64,
+    audio_samples_written: i64,
+    sample_rate: u32,
+    chunk_frames: usize,
+) -> usize {
+    if active_elapsed_us <= 0 || sample_rate == 0 || chunk_frames == 0 {
+        return 0;
+    }
+    let target_samples = ((active_elapsed_us as i128) * (sample_rate as i128) / 1_000_000) as i64;
+    let deficit = target_samples.saturating_sub(audio_samples_written);
+    if deficit < chunk_frames as i64 {
+        return 0;
+    }
+    (deficit / chunk_frames as i64) as usize
+}
+
+/// Decides whether `play_sfx` should inject procedural SFX directly into `PcmAudioMixer`.
+///
+/// In `AudioMode::MicInternalSfx`, local WASAPI render playback is already captured by
+/// WASAPI loopback whenever `loopback_active` is true — skipping direct mixer injection
+/// prevents a doubled SFX echo while falling back to direct injection if loopback is inactive.
+pub fn should_inject_direct_sfx(
+    mode: AudioMode,
+    include_sfx: bool,
+    recording_active: bool,
+    paused: bool,
+    loopback_active: bool,
+) -> bool {
+    if !include_sfx || !recording_active || paused {
+        return false;
+    }
+    match mode {
+        AudioMode::MicSfx | AudioMode::MicInternalSfx => !loopback_active,
+        AudioMode::MicOnly | AudioMode::InternalOnly | AudioMode::Mute => false,
+    }
+}
+
 struct ActiveSession {
     stop_flag: Arc<AtomicBool>,
     pause_clock: Arc<PauseOffsetClock>,
@@ -94,6 +135,8 @@ struct ActiveSession {
 pub struct RecordingController {
     state: RecordingState,
     active_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    loopback_active_flag: Arc<AtomicBool>,
     mixer: Arc<PcmAudioMixer>,
     session: Option<ActiveSession>,
     last_output_path: Option<PathBuf>,
@@ -110,6 +153,8 @@ impl RecordingController {
         Self {
             state: RecordingState::Idle,
             active_flag: Arc::new(AtomicBool::new(false)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            loopback_active_flag: Arc::new(AtomicBool::new(false)),
             mixer: Arc::new(PcmAudioMixer::new()),
             session: None,
             last_output_path: None,
@@ -118,6 +163,14 @@ impl RecordingController {
 
     pub fn active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.active_flag)
+    }
+
+    pub fn paused_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.paused_flag)
+    }
+
+    pub fn loopback_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.loopback_active_flag)
     }
 
     pub fn mixer_handle(&self) -> Arc<PcmAudioMixer> {
@@ -221,7 +274,11 @@ impl RecordingController {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pause_clock = Arc::new(PauseOffsetClock::new());
         let origin_instant = Instant::now();
-        pause_clock.start(0);
+        // NOTE: `pause_clock.start(...)` is called inside `run_recording_worker` strictly AFTER
+        // WGC, Media Foundation, and WASAPI finish initializing so video PTS 0 and audio sample 0
+        // begin together with zero startup lip-sync offset.
+        self.paused_flag.store(false, Ordering::Release);
+        self.loopback_active_flag.store(false, Ordering::Release);
         self.mixer.clear_sfx();
 
         // Channel to report encoder & WGC initialization result synchronously before returning
@@ -230,6 +287,7 @@ impl RecordingController {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_clock = Arc::clone(&pause_clock);
         let worker_mixer = Arc::clone(&self.mixer);
+        let worker_loopback_active = Arc::clone(&self.loopback_active_flag);
         let worker_output = output_path.clone();
         let worker_app = app.clone();
         let hmonitor = target_monitor.hmonitor;
@@ -266,6 +324,7 @@ impl RecordingController {
                     pause_clock: worker_clock,
                     origin_instant,
                     mixer: worker_mixer,
+                    loopback_active: worker_loopback_active,
                     init_tx,
                 })
             })
@@ -311,6 +370,8 @@ impl RecordingController {
         }
         let now_us = session.origin_instant.elapsed().as_micros() as i64;
         session.pause_clock.pause(now_us);
+        self.paused_flag.store(true, Ordering::Release);
+        self.mixer.clear_sfx();
         self.state = RecordingState::Paused;
         let payload = self.status();
         let _ = app.emit(EVENT_RECORDING_STATUS, payload.clone());
@@ -325,8 +386,10 @@ impl RecordingController {
         if self.state != RecordingState::Paused {
             return Ok(self.status());
         }
+        self.mixer.clear_sfx();
         let now_us = session.origin_instant.elapsed().as_micros() as i64;
         session.pause_clock.resume(now_us);
+        self.paused_flag.store(false, Ordering::Release);
         self.state = RecordingState::Recording;
         let payload = self.status();
         let _ = app.emit(EVENT_RECORDING_STATUS, payload.clone());
@@ -349,6 +412,9 @@ impl RecordingController {
 
         self.state = RecordingState::Idle;
         self.active_flag.store(false, Ordering::Release);
+        self.paused_flag.store(false, Ordering::Release);
+        self.loopback_active_flag.store(false, Ordering::Release);
+        self.mixer.clear_sfx();
         self.last_output_path = Some(session.output_path.clone());
         let _ = app.emit(EVENT_RECORDING_STATUS, self.status());
         let _ = app.emit(EVENT_MIC_RMS, MicRmsPayload { rms: 0.0 });
@@ -366,6 +432,9 @@ impl RecordingController {
         }
         self.state = RecordingState::Idle;
         self.active_flag.store(false, Ordering::Release);
+        self.paused_flag.store(false, Ordering::Release);
+        self.loopback_active_flag.store(false, Ordering::Release);
+        self.mixer.clear_sfx();
     }
 }
 
@@ -448,6 +517,7 @@ struct WorkerParams {
     pause_clock: Arc<PauseOffsetClock>,
     origin_instant: Instant,
     mixer: Arc<PcmAudioMixer>,
+    loopback_active: Arc<AtomicBool>,
     init_tx: std::sync::mpsc::SyncSender<Result<bool, String>>,
 }
 
@@ -469,22 +539,32 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
         }
     };
 
-    let hardware_encoder = encoder.is_hardware_accelerated();
-    let _ = params.init_tx.send(Ok(hardware_encoder));
-
     let mut wasapi = if params.encoder_config.include_audio {
         Some(WasapiCapturePipeline::start(
             params.audio_mode,
             params.selected_mic,
+            Arc::clone(&params.loopback_active),
         ))
     } else {
+        params.loopback_active.store(false, Ordering::Release);
         None
     };
+
+    // Discard any pre-start audio captured during pipeline initialization and start the
+    // shared PauseOffsetClock right now so video frame 0 and audio sample 0 lock to t = 0.
+    if let Some(audio) = &wasapi {
+        audio.flush_buffers();
+    }
+    params.mixer.clear_sfx();
+    let start_us = params.origin_instant.elapsed().as_micros() as i64;
+    params.pause_clock.start(start_us);
+
+    let hardware_encoder = encoder.is_hardware_accelerated();
+    let _ = params.init_tx.send(Ok(hardware_encoder));
 
     let fps = params.encoder_config.fps.max(1);
     let frame_interval = Duration::from_nanos(1_000_000_000u64 / fps as u64);
     let frame_dur_100ns = 10_000_000i64 / fps as i64;
-    let audio_interval = Duration::from_millis(20);
     let rms_interval = Duration::from_millis(50); // ~20 Hz
     let status_interval = Duration::from_secs(1);
 
@@ -495,7 +575,6 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
     let mut current_local_crop = params.initial_local_crop;
 
     let mut next_video_tick = Instant::now();
-    let mut next_audio_tick = Instant::now() + audio_interval;
     let mut next_rms_emit = Instant::now();
     let mut next_status_emit = Instant::now() + status_interval;
 
@@ -510,7 +589,7 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
         let now = Instant::now();
         let paused = params.pause_clock.is_paused();
 
-        // Drain audio buffers while paused so stale mic/loopback does not burst on resume
+        // Drain audio + queued SFX while paused so stale mic/loopback/SFX never burst on resume
         if paused {
             if !was_paused {
                 was_paused = true;
@@ -518,6 +597,7 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
             if let Some(audio) = &wasapi {
                 audio.flush_buffers();
             }
+            params.mixer.clear_sfx();
             // Still drain WGC frames so the pool doesn't stall
             if let Ok(Some(sz)) = wgc.poll_frame(&mut raw_frame_bgra) {
                 raw_frame_size = sz;
@@ -540,7 +620,6 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
         } else if was_paused {
             was_paused = false;
             next_video_tick = now;
-            next_audio_tick = now + audio_interval;
         }
 
         // 1. Poll WGC for freshest desktop frame
@@ -594,13 +673,23 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
             }
         }
 
-        // 3. Mix & encode 20 ms WASAPI audio ticks
+        // 3. Pace 20 ms WASAPI audio chunks directly against PauseOffsetClock active elapsed time
+        // so audio stays tightly locked to video across startup, pauses, and transient CPU stalls.
         if let Some(audio) = &wasapi {
-            if next_audio_tick + Duration::from_millis(200) < Instant::now() {
-                next_audio_tick = Instant::now();
-            }
-            while Instant::now() >= next_audio_tick && !params.stop_flag.load(Ordering::Acquire) {
-                next_audio_tick += audio_interval;
+            let now_us = params.origin_instant.elapsed().as_micros() as i64;
+            let active_us = params.pause_clock.elapsed_active_us(now_us);
+            let pending = compute_pending_audio_chunks(
+                active_us,
+                audio_samples_written,
+                SAMPLE_RATE,
+                CHUNK_FRAMES_20MS,
+            )
+            .min(25); // cap single-iteration burst to 500 ms so video stays responsive
+
+            for _ in 0..pending {
+                if params.stop_flag.load(Ordering::Acquire) || params.pause_clock.is_paused() {
+                    break;
+                }
                 let (mic_mono, loopback_stereo) = audio.drain_20ms_chunk();
                 let (mixed_stereo, rms) = params.mixer.mix_stereo_with_queued_sfx(
                     &mic_mono,
@@ -618,6 +707,8 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
                     .is_ok()
                 {
                     audio_samples_written += CHUNK_FRAMES_20MS as i64;
+                } else {
+                    break;
                 }
             }
         }
@@ -648,9 +739,8 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
             next_status_emit = now + status_interval;
         }
 
-        // Sleep briefly until the next due video/audio tick
-        let next_due = next_video_tick.min(next_audio_tick);
-        let sleep_dur = next_due
+        // Sleep briefly until the next video frame or audio chunk
+        let sleep_dur = next_video_tick
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(5));
         if !sleep_dur.is_zero() {
@@ -717,5 +807,148 @@ mod tests {
         let req: StartRecordingRequest = serde_json::from_str(req_json).expect("deserialize req");
         assert_eq!(req.target_mode, CaptureTargetMode::Window);
         assert_eq!(req.window_hwnd, Some(1234));
+    }
+
+    #[test]
+    fn test_audio_pacing_locks_to_pause_offset_clock_across_startup_pause_and_stall() {
+        let clock = PauseOffsetClock::new();
+        // Simulate 420 ms spent initializing WGC + Media Foundation + WASAPI before starting clock
+        let init_done_us = 420_000i64;
+        clock.start(init_done_us);
+        assert_eq!(clock.elapsed_active_us(init_done_us), 0);
+        assert_eq!(clock.adjusted_pts_us(init_done_us), Some(0));
+
+        let mut samples_written: i64 = 0;
+
+        // 1. After 100 ms of active recording: 5 chunks of 20 ms = 4800 samples
+        let t1 = init_done_us + 100_000;
+        let c1 = compute_pending_audio_chunks(
+            clock.elapsed_active_us(t1),
+            samples_written,
+            SAMPLE_RATE,
+            CHUNK_FRAMES_20MS,
+        );
+        assert_eq!(c1, 5);
+        samples_written += c1 as i64 * CHUNK_FRAMES_20MS as i64;
+        assert_eq!(samples_written, 4_800);
+
+        // 2. Pause for 3.0 seconds: zero pending chunks while paused
+        let pause_at = init_done_us + 100_000;
+        clock.pause(pause_at);
+        let c_paused = compute_pending_audio_chunks(
+            clock.elapsed_active_us(pause_at + 2_500_000),
+            samples_written,
+            SAMPLE_RATE,
+            CHUNK_FRAMES_20MS,
+        );
+        assert_eq!(c_paused, 0);
+
+        // 3. Resume at +3.0 s, then experience a 140 ms CPU stall -> 7 chunks needed, zero drift
+        let resume_at = pause_at + 3_000_000;
+        clock.resume(resume_at);
+        let after_stall = resume_at + 140_000;
+        let c_stall = compute_pending_audio_chunks(
+            clock.elapsed_active_us(after_stall),
+            samples_written,
+            SAMPLE_RATE,
+            CHUNK_FRAMES_20MS,
+        );
+        assert_eq!(c_stall, 7);
+        samples_written += c_stall as i64 * CHUNK_FRAMES_20MS as i64;
+        // Total active time = 240 ms -> exactly 11_520 samples @ 48 kHz (PTS matches video!)
+        assert_eq!(samples_written, 11_520);
+        assert_eq!(clock.adjusted_pts_us(after_stall), Some(240_000));
+    }
+
+    #[test]
+    fn test_clear_sfx_during_pause_prevents_stale_burst_on_resume() {
+        let mixer = PcmAudioMixer::new();
+        mixer.enqueue_sfx(vec![12_000i16; 960], 0.8);
+
+        // Pause clears queued SFX so resuming outputs clean silence
+        mixer.clear_sfx();
+
+        let (resumed_out, _) = mixer.mix_stereo_with_queued_sfx(
+            &[0i16; 960],
+            &[0i16; 1920],
+            960,
+            AudioMode::MicSfx,
+            true,
+        );
+        assert!(
+            resumed_out.iter().all(|&s| s == 0),
+            "expected zero stale SFX burst after pause clear_sfx()"
+        );
+    }
+
+    #[test]
+    fn test_should_inject_direct_sfx_prevents_double_echo_when_loopback_active() {
+        // Default MicInternalSfx with live WASAPI loopback -> skip direct injection (avoid echo)
+        assert!(!should_inject_direct_sfx(
+            AudioMode::MicInternalSfx,
+            true,
+            true,
+            false,
+            true,
+        ));
+        // MicInternalSfx when loopback failed/inactive -> fall back to direct injection
+        assert!(should_inject_direct_sfx(
+            AudioMode::MicInternalSfx,
+            true,
+            true,
+            false,
+            false,
+        ));
+        // MicSfx (no loopback) -> inject directly into recording mix
+        assert!(should_inject_direct_sfx(
+            AudioMode::MicSfx,
+            true,
+            true,
+            false,
+            false,
+        ));
+        // Never inject when paused, idle, include_sfx=false, or non-SFX audio modes
+        assert!(!should_inject_direct_sfx(
+            AudioMode::MicSfx,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_inject_direct_sfx(
+            AudioMode::MicSfx,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_inject_direct_sfx(
+            AudioMode::MicSfx,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_inject_direct_sfx(
+            AudioMode::MicOnly,
+            true,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_inject_direct_sfx(
+            AudioMode::InternalOnly,
+            true,
+            true,
+            false,
+            true,
+        ));
+        assert!(!should_inject_direct_sfx(
+            AudioMode::Mute,
+            true,
+            true,
+            false,
+            false,
+        ));
     }
 }

@@ -82,7 +82,7 @@ impl PauseOffsetClock {
         Some(monotonic)
     }
 
-    pub fn elapsed_active_ms(&self, now_us: i64) -> u64 {
+    pub fn elapsed_active_us(&self, now_us: i64) -> i64 {
         let Ok(guard) = self.inner.lock() else {
             return 0;
         };
@@ -94,11 +94,14 @@ impl PauseOffsetClock {
         } else {
             now_us
         };
-        let active_us = effective_now
+        effective_now
             .saturating_sub(guard.start_us)
             .saturating_sub(guard.total_paused_us)
-            .max(0);
-        (active_us / 1_000) as u64
+            .max(0)
+    }
+
+    pub fn elapsed_active_ms(&self, now_us: i64) -> u64 {
+        (self.elapsed_active_us(now_us) / 1_000) as u64
     }
 }
 

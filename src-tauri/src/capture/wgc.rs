@@ -28,7 +28,7 @@ mod win_wgc {
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-    pub struct WgcMonitorCapture {
+    struct WgcInner {
         d3d_device: ID3D11Device,
         d3d_context: ID3D11DeviceContext,
         winrt_device: IDirect3DDevice,
@@ -37,6 +37,12 @@ mod win_wgc {
         pool_size: SizeInt32,
         staging: Option<ID3D11Texture2D>,
         staging_size: (u32, u32),
+    }
+
+    pub struct WgcMonitorCapture {
+        // All COM/WinRT handles live inside `inner` so `Drop::drop` can close and release
+        // every single D3D11/WinRT interface strictly BEFORE calling `RoUninitialize()`.
+        inner: Option<WgcInner>,
         ro_initialized: bool,
     }
 
@@ -48,8 +54,11 @@ mod win_wgc {
 
             let ro_initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
 
-            match Self::init_inner(hmonitor, ro_initialized) {
-                Ok(cap) => Ok(cap),
+            match Self::init_inner(hmonitor) {
+                Ok(inner) => Ok(Self {
+                    inner: Some(inner),
+                    ro_initialized,
+                }),
                 Err(err) => {
                     if ro_initialized {
                         unsafe { RoUninitialize() };
@@ -59,7 +68,7 @@ mod win_wgc {
             }
         }
 
-        fn init_inner(hmonitor: isize, ro_initialized: bool) -> Result<Self, String> {
+        fn init_inner(hmonitor: isize) -> Result<WgcInner, String> {
             let (d3d_device, d3d_context) = create_d3d11_device()?;
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
@@ -108,7 +117,7 @@ mod win_wgc {
                 .StartCapture()
                 .map_err(|e| format!("GraphicsCaptureSession::StartCapture failed: {e}"))?;
 
-            Ok(Self {
+            Ok(WgcInner {
                 d3d_device,
                 d3d_context,
                 winrt_device,
@@ -117,14 +126,16 @@ mod win_wgc {
                 pool_size: size,
                 staging: None,
                 staging_size: (0, 0),
-                ro_initialized,
             })
         }
 
         pub fn size(&self) -> (u32, u32) {
+            let Some(inner) = self.inner.as_ref() else {
+                return (0, 0);
+            };
             (
-                self.pool_size.Width.max(0) as u32,
-                self.pool_size.Height.max(0) as u32,
+                inner.pool_size.Width.max(0) as u32,
+                inner.pool_size.Height.max(0) as u32,
             )
         }
 
@@ -132,12 +143,16 @@ mod win_wgc {
         /// tightly packed top-down BGRA pixels into `out_bgra`. Returns `Ok(None)` if no new
         /// desktop frame arrived since the last poll (caller may re-use the previous frame).
         pub fn poll_frame(&mut self, out_bgra: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
-            let Ok(mut latest) = self.frame_pool.TryGetNextFrame() else {
+            let Some(inner) = self.inner.as_mut() else {
+                return Ok(None);
+            };
+
+            let Ok(mut latest) = inner.frame_pool.TryGetNextFrame() else {
                 return Ok(None);
             };
 
             // Drain any queued older frames so we always encode the freshest desktop image
-            while let Ok(newer) = self.frame_pool.TryGetNextFrame() {
+            while let Ok(newer) = inner.frame_pool.TryGetNextFrame() {
                 let _ = latest.Close();
                 latest = newer;
             }
@@ -145,17 +160,17 @@ mod win_wgc {
             let content_size = latest
                 .ContentSize()
                 .map_err(|e| format!("Frame ContentSize failed: {e}"))?;
-            if content_size.Width != self.pool_size.Width
-                || content_size.Height != self.pool_size.Height
+            if content_size.Width != inner.pool_size.Width
+                || content_size.Height != inner.pool_size.Height
             {
                 if content_size.Width > 0 && content_size.Height > 0 {
-                    let _ = self.frame_pool.Recreate(
-                        &self.winrt_device,
+                    let _ = inner.frame_pool.Recreate(
+                        &inner.winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
                         2,
                         content_size,
                     );
-                    self.pool_size = content_size;
+                    inner.pool_size = content_size;
                 }
             }
 
@@ -179,7 +194,7 @@ mod win_wgc {
                 return Ok(None);
             }
 
-            if self.staging.is_none() || self.staging_size != (w, h) {
+            if inner.staging.is_none() || inner.staging_size != (w, h) {
                 let mut staging_desc = desc;
                 staging_desc.Usage = D3D11_USAGE_STAGING;
                 staging_desc.BindFlags = 0;
@@ -187,23 +202,25 @@ mod win_wgc {
                 staging_desc.MiscFlags = 0;
                 let mut staging_tex: Option<ID3D11Texture2D> = None;
                 unsafe {
-                    self.d3d_device
+                    inner
+                        .d3d_device
                         .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
                         .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
                 }
-                self.staging = staging_tex;
-                self.staging_size = (w, h);
+                inner.staging = staging_tex;
+                inner.staging_size = (w, h);
             }
 
-            let staging = self
+            let staging = inner
                 .staging
                 .as_ref()
                 .ok_or_else(|| "Staging texture missing".to_string())?;
 
             unsafe {
-                self.d3d_context.CopyResource(staging, &texture);
+                inner.d3d_context.CopyResource(staging, &texture);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.d3d_context
+                inner
+                    .d3d_context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| format!("D3D11 Map(READ) failed: {e}"))?;
 
@@ -221,7 +238,7 @@ mod win_wgc {
                     dst_row.copy_from_slice(src_row);
                 }
 
-                self.d3d_context.Unmap(staging, 0);
+                inner.d3d_context.Unmap(staging, 0);
             }
 
             let _ = latest.Close();
@@ -231,9 +248,12 @@ mod win_wgc {
 
     impl Drop for WgcMonitorCapture {
         fn drop(&mut self) {
-            let _ = self.session.Close();
-            let _ = self.frame_pool.Close();
-            self.staging = None;
+            if let Some(inner) = self.inner.take() {
+                let _ = inner.session.Close();
+                let _ = inner.frame_pool.Close();
+                // Drop every D3D11/WinRT interface strictly BEFORE RoUninitialize().
+                drop(inner);
+            }
             if self.ro_initialized {
                 unsafe {
                     RoUninitialize();

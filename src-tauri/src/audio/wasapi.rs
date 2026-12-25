@@ -224,14 +224,20 @@ pub fn play_sfx_local(samples: Vec<i16>, volume: f32) {
 /// Background WASAPI microphone + desktop loopback capture pipeline producing 48 kHz Int16 buffers.
 pub struct WasapiCapturePipeline {
     stop: Arc<AtomicBool>,
+    loopback_active: Arc<AtomicBool>,
     mic_ring: Arc<Mutex<VecDeque<i16>>>,
     loopback_ring: Arc<Mutex<VecDeque<i16>>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl WasapiCapturePipeline {
-    pub fn start(mode: AudioMode, selected_mic_id: Option<String>) -> Self {
+    pub fn start(
+        mode: AudioMode,
+        selected_mic_id: Option<String>,
+        loopback_active: Arc<AtomicBool>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        loopback_active.store(false, Ordering::Release);
         let mic_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_FRAMES)));
         let loopback_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_FRAMES * 2)));
         let mut threads = Vec::new();
@@ -256,6 +262,8 @@ impl WasapiCapturePipeline {
                             mic_id.as_deref(),
                             stop_c,
                             ring_c,
+                            None,
+                            None,
                         );
                     })
                 {
@@ -266,12 +274,24 @@ impl WasapiCapturePipeline {
             if capture_loopback {
                 let stop_c = Arc::clone(&stop);
                 let ring_c = Arc::clone(&loopback_ring);
+                let lb_flag = Arc::clone(&loopback_active);
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
                 if let Ok(handle) = thread::Builder::new()
                     .name("smartcast-wasapi-loopback".to_string())
                     .spawn(move || {
-                        let _ = win_wasapi::run_capture_loop(true, None, stop_c, ring_c);
+                        let _ = win_wasapi::run_capture_loop(
+                            true,
+                            None,
+                            stop_c,
+                            ring_c,
+                            Some(lb_flag),
+                            Some(ready_tx),
+                        );
                     })
                 {
+                    // Wait briefly for WASAPI loopback Start() confirmation so `loopback_active`
+                    // is settled before recording begins and before the first `play_sfx` call.
+                    let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(250));
                     threads.push(handle);
                 }
             }
@@ -284,10 +304,15 @@ impl WasapiCapturePipeline {
 
         Self {
             stop,
+            loopback_active,
             mic_ring,
             loopback_ring,
             threads,
         }
+    }
+
+    pub fn is_loopback_active(&self) -> bool {
+        self.loopback_active.load(Ordering::Acquire)
     }
 
     /// Drains one 20 ms tick (960 frames @ 48 kHz):
@@ -314,6 +339,7 @@ impl WasapiCapturePipeline {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        self.loopback_active.store(false, Ordering::Release);
     }
 }
 
@@ -469,38 +495,87 @@ mod win_wasapi {
         }
     }
 
+    struct ActiveFlagGuard(Option<Arc<AtomicBool>>);
+    impl Drop for ActiveFlagGuard {
+        fn drop(&mut self) {
+            if let Some(flag) = &self.0 {
+                flag.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub fn run_capture_loop(
         loopback: bool,
         device_id: Option<&str>,
         stop: Arc<AtomicBool>,
         ring: Arc<Mutex<VecDeque<i16>>>,
+        active_flag: Option<Arc<AtomicBool>>,
+        ready_tx: Option<std::sync::mpsc::SyncSender<bool>>,
     ) -> Result<(), String> {
+        let _active_guard = ActiveFlagGuard(active_flag.clone());
         let _com = ComGuard::init_mta();
+        let notify_err = |tx: &Option<std::sync::mpsc::SyncSender<bool>>| {
+            if let Some(ch) = tx {
+                let _ = ch.send(false);
+            }
+        };
+
         let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
+            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+                Ok(e) => e,
+                Err(e) => {
+                    notify_err(&ready_tx);
+                    return Err(format!("MMDeviceEnumerator failed: {e}"));
+                }
+            };
 
         let device: IMMDevice = if loopback {
-            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-                .map_err(|e| format!("GetDefaultAudioEndpoint(render) failed: {e}"))?
+            match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) } {
+                Ok(d) => d,
+                Err(e) => {
+                    notify_err(&ready_tx);
+                    return Err(format!("GetDefaultAudioEndpoint(render) failed: {e}"));
+                }
+            }
         } else if let Some(id) = device_id {
             let wide: Vec<u16> = std::ffi::OsStr::new(id)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
+            match unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
                 .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) })
-                .map_err(|e| format!("Failed to open capture mic: {e}"))?
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    notify_err(&ready_tx);
+                    return Err(format!("Failed to open capture mic: {e}"));
+                }
+            }
         } else {
-            unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }
-                .map_err(|e| format!("GetDefaultAudioEndpoint(capture) failed: {e}"))?
+            match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+                Ok(d) => d,
+                Err(e) => {
+                    notify_err(&ready_tx);
+                    return Err(format!("GetDefaultAudioEndpoint(capture) failed: {e}"));
+                }
+            }
         };
 
-        let audio_client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
-            .map_err(|e| format!("IMMDevice::Activate(IAudioClient) failed: {e}"))?;
+        let audio_client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+            Ok(c) => c,
+            Err(e) => {
+                notify_err(&ready_tx);
+                return Err(format!("IMMDevice::Activate(IAudioClient) failed: {e}"));
+            }
+        };
 
-        let mix_fmt_ptr = unsafe { audio_client.GetMixFormat() }
-            .map_err(|e| format!("IAudioClient::GetMixFormat failed: {e}"))?;
+        let mix_fmt_ptr = match unsafe { audio_client.GetMixFormat() } {
+            Ok(p) => p,
+            Err(e) => {
+                notify_err(&ready_tx);
+                return Err(format!("IAudioClient::GetMixFormat failed: {e}"));
+            }
+        };
         let (channels, sample_rate, bits, is_float, block_align) = parse_wave_format(mix_fmt_ptr);
 
         let stream_flags = if loopback {
@@ -521,13 +596,32 @@ mod win_wasapi {
             )
         };
         unsafe { CoTaskMemFree(Some(mix_fmt_ptr as *const _)) };
-        init_res.map_err(|e| format!("IAudioClient::Initialize failed: {e}"))?;
+        if let Err(e) = init_res {
+            notify_err(&ready_tx);
+            return Err(format!("IAudioClient::Initialize failed: {e}"));
+        }
 
-        let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
-            .map_err(|e| format!("IAudioClient::GetService(IAudioCaptureClient) failed: {e}"))?;
+        let capture_client: IAudioCaptureClient = match unsafe { audio_client.GetService() } {
+            Ok(c) => c,
+            Err(e) => {
+                notify_err(&ready_tx);
+                return Err(format!(
+                    "IAudioClient::GetService(IAudioCaptureClient) failed: {e}"
+                ));
+            }
+        };
 
-        unsafe { audio_client.Start() }
-            .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
+        if let Err(e) = unsafe { audio_client.Start() } {
+            notify_err(&ready_tx);
+            return Err(format!("IAudioClient::Start failed: {e}"));
+        }
+
+        if let Some(flag) = &active_flag {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(ch) = &ready_tx {
+            let _ = ch.send(true);
+        }
 
         let max_samples = if loopback {
             MAX_RING_FRAMES * 2
