@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
@@ -66,6 +66,7 @@ struct ActivePhoneSocket {
 /// Shared runtime state for the embedded Phone Camera Bridge HTTP/HTTPS + WebSocket router.
 pub struct PhoneCamServerState {
     active_token: RwLock<String>,
+    stopped: AtomicBool,
     mode: PhoneBridgeMode,
     app_handle: Option<AppHandle>,
     phone_connected: AtomicBool,
@@ -78,6 +79,7 @@ impl PhoneCamServerState {
     pub fn new(token: String, mode: PhoneBridgeMode, app_handle: Option<AppHandle>) -> Self {
         Self {
             active_token: RwLock::new(token),
+            stopped: AtomicBool::new(false),
             mode,
             app_handle,
             phone_connected: AtomicBool::new(false),
@@ -94,12 +96,26 @@ impl PhoneCamServerState {
             .unwrap_or_default()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     /// Replaces the active pairing token and immediately disconnects any phone using the old token.
     pub fn set_token(&self, new_token: String) {
         if let Ok(mut guard) = self.active_token.write() {
             *guard = new_token;
         }
         self.disconnect_active_phone("Session token rotated");
+    }
+
+    /// Permanently invalidates the active session token and immediately disconnects any active phone.
+    /// Prevents pooled HTTP/1.1 keep-alive sockets from reloading `/cam` or upgrading `/ws` after `stop()`.
+    pub fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.active_token.write() {
+            guard.clear();
+        }
+        self.disconnect_active_phone("Bridge stopped");
     }
 
     pub fn is_phone_connected(&self) -> bool {
@@ -148,17 +164,19 @@ impl PhoneCamServerState {
         &self,
         outbound_tx: mpsc::UnboundedSender<String>,
         disconnect_tx: oneshot::Sender<String>,
-    ) -> u64 {
+    ) -> Option<u64> {
+        let mut guard = self.active_phone.lock().ok()?;
+        if self.stopped.load(Ordering::Acquire) || self.current_token().is_empty() {
+            return None;
+        }
         let id = self.next_conn_id.fetch_add(1, Ordering::AcqRel);
-        let replaced = if let Ok(mut guard) = self.active_phone.lock() {
-            guard.replace(ActivePhoneSocket {
-                id,
-                outbound_tx,
-                disconnect_tx: Some(disconnect_tx),
-            })
-        } else {
-            None
-        };
+        let replaced = guard.replace(ActivePhoneSocket {
+            id,
+            outbound_tx,
+            disconnect_tx: Some(disconnect_tx),
+        });
+        drop(guard);
+
         if let Some(mut old) = replaced {
             if let Some(tx) = old.disconnect_tx.take() {
                 let _ = tx.send("Replaced by newer phone camera connection".to_string());
@@ -169,7 +187,7 @@ impl PhoneCamServerState {
         }
         self.phone_connected.store(true, Ordering::Release);
         self.emit_status(true, Some(self.mode), None);
-        id
+        Some(id)
     }
 
     fn unregister_socket_if_current(&self, conn_id: u64) {
@@ -377,6 +395,9 @@ async fn cam_page_handler(
     State(state): State<Arc<PhoneCamServerState>>,
     query: Result<Query<TokenQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
+    if state.is_stopped() {
+        return unauthorized_response();
+    }
     let provided = query.ok().and_then(|q| q.0.token);
     let expected = state.current_token();
     if !validate_token(&expected, provided.as_deref()) {
@@ -399,6 +420,9 @@ async fn ws_signal_handler(
     query: Result<Query<TokenQuery>, axum::extract::rejection::QueryRejection>,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
+    if state.is_stopped() {
+        return unauthorized_response();
+    }
     let provided = query.ok().and_then(|q| q.0.token);
     let expected = state.current_token();
     if !validate_token(&expected, provided.as_deref()) {
@@ -420,7 +444,15 @@ async fn handle_phone_socket(socket: WebSocket, state: Arc<PhoneCamServerState>)
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
     let (disconnect_tx, mut disconnect_rx) = oneshot::channel::<String>();
 
-    let conn_id = state.register_socket(outbound_tx, disconnect_tx);
+    let Some(conn_id) = state.register_socket(outbound_tx, disconnect_tx) else {
+        let _ = ws_tx
+            .send(Message::Close(Some(CloseFrame {
+                code: 4001,
+                reason: "Bridge stopped".into(),
+            })))
+            .await;
+        return;
+    };
 
     loop {
         tokio::select! {
@@ -484,11 +516,22 @@ pub fn build_phone_cam_router(state: Arc<PhoneCamServerState>) -> Router {
         .with_state(state)
 }
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn run_https_server(
     std_listener: StdTcpListener,
     tls_acceptor: TlsAcceptor,
     router: Router,
-    mut shutdown_rx: oneshot::Receiver<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
         return;
@@ -496,7 +539,7 @@ async fn run_https_server(
 
     loop {
         tokio::select! {
-            _ = &mut shutdown_rx => {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 break;
             }
             accepted = listener.accept() => {
@@ -505,22 +548,35 @@ async fn run_https_server(
                 };
                 let acceptor = tls_acceptor.clone();
                 let app = router.clone();
+                let mut conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
-                    let handshake = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        acceptor.accept(tcp_stream),
-                    )
-                    .await;
+                    let handshake = tokio::select! {
+                        _ = wait_for_shutdown(&mut conn_shutdown) => return,
+                        res = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            acceptor.accept(tcp_stream),
+                        ) => res,
+                    };
                     if let Ok(Ok(tls_stream)) = handshake {
                         let io = TokioIo::new(tls_stream);
                         let svc = service_fn(move |req| {
                             let app = app.clone();
                             async move { app.oneshot(req).await }
                         });
-                        let _ = http1::Builder::new()
+                        let conn = http1::Builder::new()
                             .serve_connection(io, svc)
-                            .with_upgrades()
-                            .await;
+                            .with_upgrades();
+                        tokio::pin!(conn);
+                        tokio::select! {
+                            _ = &mut conn => {}
+                            _ = wait_for_shutdown(&mut conn_shutdown) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    &mut conn,
+                                ).await;
+                            }
+                        }
                     }
                 });
             }
@@ -531,14 +587,14 @@ async fn run_https_server(
 async fn run_http_server(
     std_listener: StdTcpListener,
     router: Router,
-    shutdown_rx: oneshot::Receiver<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
         return;
     };
     let _ = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
+            wait_for_shutdown(&mut shutdown_rx).await;
         })
         .await;
 }
@@ -552,9 +608,22 @@ struct UsbCleanup {
 struct ActiveBridge {
     session: PhoneSessionInfo,
     state: Arc<PhoneCamServerState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: watch::Sender<bool>,
     server_task: tauri::async_runtime::JoinHandle<()>,
     usb_cleanup: Option<UsbCleanup>,
+}
+
+/// Deterministically tears down an `ActiveBridge`: invalidates token & drops active phone WS,
+/// broadcasts shutdown to all live HTTP/1.1 keep-alive connections, aborts the accept loop,
+/// removes any active `adb reverse` tunnel, and emits disconnected status.
+fn cleanup_bridge(mut bridge: ActiveBridge) {
+    bridge.state.shutdown();
+    let _ = bridge.shutdown_tx.send(true);
+    bridge.server_task.abort();
+    if let Some(usb) = bridge.usb_cleanup.take() {
+        remove_usb_reverse(&usb.adb_path, &usb.serial, usb.port);
+    }
+    bridge.state.emit_status(false, None, None);
 }
 
 /// Lifecycle manager for SmartCast's on-demand Wi-Fi QR HTTPS server & Wired USB Android ADB bridge.
@@ -619,7 +688,7 @@ impl PhoneCamManager {
         ));
         let router = build_phone_cam_router(Arc::clone(&state));
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_task = tauri::async_runtime::spawn(run_https_server(
             std_listener,
             tls_acceptor,
@@ -638,17 +707,23 @@ impl PhoneCamManager {
             phone_connected: false,
         };
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| "PhoneCamManager lock poisoned".to_string())?;
-        *guard = Some(ActiveBridge {
+        let new_bridge = ActiveBridge {
             session: session.clone(),
             state,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             server_task,
             usb_cleanup: None,
-        });
+        };
+        let displaced = match self.inner.lock() {
+            Ok(mut guard) => guard.replace(new_bridge),
+            Err(_) => {
+                cleanup_bridge(new_bridge);
+                return Err("PhoneCamManager lock poisoned".to_string());
+            }
+        };
+        if let Some(prev) = displaced {
+            cleanup_bridge(prev);
+        }
 
         Ok(session)
     }
@@ -757,7 +832,7 @@ impl PhoneCamManager {
         ));
         let router = build_phone_cam_router(Arc::clone(&state));
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_task =
             tauri::async_runtime::spawn(run_http_server(std_listener, router, shutdown_rx));
 
@@ -775,21 +850,27 @@ impl PhoneCamManager {
             phone_connected: false,
         };
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| "PhoneCamManager lock poisoned".to_string())?;
-        *guard = Some(ActiveBridge {
+        let new_bridge = ActiveBridge {
             session: session.clone(),
             state,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             server_task,
             usb_cleanup: Some(UsbCleanup {
                 adb_path,
                 serial: target_device.serial,
                 port,
             }),
-        });
+        };
+        let displaced = match self.inner.lock() {
+            Ok(mut guard) => guard.replace(new_bridge),
+            Err(_) => {
+                cleanup_bridge(new_bridge);
+                return Err("PhoneCamManager lock poisoned".to_string());
+            }
+        };
+        if let Some(prev) = displaced {
+            cleanup_bridge(prev);
+        }
 
         Ok(session)
     }
@@ -846,19 +927,12 @@ impl PhoneCamManager {
     }
 
     /// Stops any active Wi-Fi or USB phone camera server, disconnects active WebSockets,
+    /// invalidates the active token, shuts down live HTTP/1.1 keep-alive connections,
     /// and removes any active `adb reverse` tunnel.
     pub fn stop(&self) {
         let existing = self.inner.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(mut bridge) = existing {
-            bridge.state.disconnect_active_phone("Bridge stopped");
-            if let Some(tx) = bridge.shutdown_tx.take() {
-                let _ = tx.send(());
-            }
-            bridge.server_task.abort();
-            if let Some(usb) = bridge.usb_cleanup.take() {
-                remove_usb_reverse(&usb.adb_path, &usb.serial, usb.port);
-            }
-            bridge.state.emit_status(false, None, None);
+        if let Some(bridge) = existing {
+            cleanup_bridge(bridge);
         }
     }
 
@@ -963,7 +1037,7 @@ mod tests {
         // Register a mock active phone socket and rotate token -> active phone MUST be disconnected immediately
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
         let (disconnect_tx, mut disconnect_rx) = oneshot::channel();
-        state.register_socket(outbound_tx, disconnect_tx);
+        assert!(state.register_socket(outbound_tx, disconnect_tx).is_some());
         assert!(state.is_phone_connected());
 
         // Desktop signal forwarding works while connected
@@ -1047,5 +1121,132 @@ mod tests {
         build_tls_acceptor(&cert2, &key2).expect("build regenerated rustls TlsAcceptor");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_clears_token_disconnects_phone_and_rejects_requests() {
+        let token = "11223344556677889900AABBCCDDEEFF";
+        let state = Arc::new(PhoneCamServerState::new(
+            token.to_string(),
+            PhoneBridgeMode::WifiQr,
+            None,
+        ));
+        let app = build_phone_cam_router(Arc::clone(&state));
+
+        // Before shutdown: valid token succeeds on /cam
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/cam?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Register an active phone socket
+        let (outbound_tx, _outbound_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, mut disconnect_rx) = oneshot::channel();
+        assert!(state.register_socket(outbound_tx, disconnect_tx).is_some());
+        assert!(state.is_phone_connected());
+
+        // Shutdown invalidates token, disconnects active WS, and blocks future registrations
+        state.shutdown();
+        assert!(state.is_stopped());
+        assert!(state.current_token().is_empty());
+        assert!(!state.is_phone_connected());
+        let reason = disconnect_rx
+            .try_recv()
+            .expect("shutdown must disconnect active phone socket");
+        assert!(reason.contains("Bridge stopped"));
+
+        let (late_out_tx, _late_out_rx) = mpsc::unbounded_channel();
+        let (late_disc_tx, _late_disc_rx) = oneshot::channel();
+        assert!(state.register_socket(late_out_tx, late_disc_tx).is_none());
+        assert!(!state.is_phone_connected());
+
+        // Pooled HTTP/1.1 keep-alive requests with prior token MUST return 401 on BOTH /cam and /ws
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/cam?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/ws?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_bridge_shuts_down_state_and_fires_watch_signal() {
+        let token = "AABBCCDDEEFF00112233445566778899";
+        let state = Arc::new(PhoneCamServerState::new(
+            token.to_string(),
+            PhoneBridgeMode::WifiQr,
+            None,
+        ));
+        let app = build_phone_cam_router(Arc::clone(&state));
+
+        let (outbound_tx, _outbound_rx) = mpsc::unbounded_channel();
+        let (disconnect_tx, mut disconnect_rx) = oneshot::channel();
+        assert!(state.register_socket(outbound_tx, disconnect_tx).is_some());
+        assert!(state.is_phone_connected());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut task_shutdown_rx = shutdown_rx.clone();
+        let server_task = tauri::async_runtime::spawn(async move {
+            wait_for_shutdown(&mut task_shutdown_rx).await;
+        });
+
+        let bridge = ActiveBridge {
+            session: PhoneSessionInfo {
+                mode: PhoneBridgeMode::WifiQr,
+                url: format!("https://192.168.1.42:5555/cam?token={token}"),
+                qr_svg: "<svg></svg>".to_string(),
+                token: token.to_string(),
+                port: 5555,
+                lan_ip: Some("192.168.1.42".to_string()),
+                device_serial: None,
+                phone_connected: true,
+            },
+            state: Arc::clone(&state),
+            shutdown_tx,
+            server_task,
+            usb_cleanup: None,
+        };
+
+        cleanup_bridge(bridge);
+
+        assert!(*shutdown_rx.borrow(), "cleanup_bridge must fire shutdown watch signal");
+        assert!(state.is_stopped());
+        assert!(state.current_token().is_empty());
+        assert!(!state.is_phone_connected());
+        assert!(disconnect_rx.try_recv().is_ok());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/cam?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
