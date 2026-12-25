@@ -711,6 +711,11 @@
           closePeerConnection();
           if (event && (event.code === 4001 || event.code === 1008)) {
             tokenExpired = true;
+            if (localStream) {
+              localStream.getTracks().forEach((t) => t.stop());
+              localStream = null;
+              previewEl.srcObject = null;
+            }
             setStatus('error', 'Session expired');
             showNotice(
               'Pairing Code Rotated',

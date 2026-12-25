@@ -249,15 +249,29 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     Ok(store.load())
 }
 
+fn save_settings_preserving_security(
+    store: &SettingsStore,
+    incoming: AppSettings,
+) -> Result<AppSettings, String> {
+    let existing = store.load();
+    let mut merged = incoming.clamped();
+    merged.first_launch_epoch_ms = existing.first_launch_epoch_ms;
+    merged.pro_license_key = existing.pro_license_key;
+    merged.cached_cloud_license_key = existing.cached_cloud_license_key;
+    merged.cached_cloud_expires_at_epoch_ms = existing.cached_cloud_expires_at_epoch_ms;
+    merged.terms_accepted_version = existing.terms_accepted_version;
+    merged.app_lock_pin_hash = existing.app_lock_pin_hash;
+    store.save(&merged)?;
+    Ok(merged)
+}
+
 #[tauri::command]
 fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<AppSettings, String> {
     let store = state
         .settings_store
         .lock()
         .map_err(|_| "Settings store lock poisoned".to_string())?;
-    let clamped = settings.clamped();
-    store.save(&clamped)?;
-    Ok(clamped)
+    save_settings_preserving_security(&store, settings)
 }
 
 #[tauri::command]
@@ -892,11 +906,14 @@ pub fn run() {
                 // Keep tray + armed overlay alive if `main` was closed to save RAM (code is None).
                 // Explicit exit via Tray "Quit SmartCast" sets code = Some(0) and exits cleanly.
                 if code.is_none() {
-                    let armed = app_handle
+                    let keep_alive = app_handle
                         .try_state::<AppState>()
-                        .map(|s| s.overlay_armed.load(Ordering::Acquire))
+                        .map(|s| {
+                            s.overlay_armed.load(Ordering::Acquire)
+                                || s.recording_active.load(Ordering::Acquire)
+                        })
                         .unwrap_or(false);
-                    if armed {
+                    if keep_alive {
                         api.prevent_exit();
                         return;
                     }
@@ -1090,5 +1107,35 @@ mod tests {
         assert_eq!(s3.pro_license_key, "SMARTCAST-PRO-Y4V3LZ44-E5G2QFP7");
         assert_eq!(s3.cached_cloud_license_key, "");
         assert_eq!(s3.cached_cloud_expires_at_epoch_ms, 0);
+    }
+
+    #[test]
+    fn test_save_settings_preserves_backend_security_fields() {
+        let dir = TempDirGuard::new("save-sec");
+        let store = SettingsStore::new(dir.0.clone());
+
+        let mut initial = AppSettings::default();
+        initial.first_launch_epoch_ms = 1_766_000_000_000;
+        initial.cached_cloud_license_key = "SC-PRO-3650D-7A9C4E".to_string();
+        initial.cached_cloud_expires_at_epoch_ms = 1_900_000_000_000;
+        initial.terms_accepted_version = 1;
+        initial.app_lock_pin_hash = "v1:salt:hash".to_string();
+        store.save(&initial).expect("seed initial settings");
+
+        // Stale UI sends blank security fields alongside a legitimate UI tweak
+        let mut stale_ui = AppSettings::default();
+        stale_ui.fade_hold_seconds = 4.5;
+        stale_ui.first_launch_epoch_ms = 0;
+        stale_ui.cached_cloud_license_key.clear();
+        stale_ui.terms_accepted_version = 0;
+        stale_ui.app_lock_pin_hash.clear();
+
+        let saved = save_settings_preserving_security(&store, stale_ui).expect("save settings");
+        assert_eq!(saved.fade_hold_seconds, 4.5);
+        assert_eq!(saved.first_launch_epoch_ms, 1_766_000_000_000);
+        assert_eq!(saved.cached_cloud_license_key, "SC-PRO-3650D-7A9C4E");
+        assert_eq!(saved.cached_cloud_expires_at_epoch_ms, 1_900_000_000_000);
+        assert_eq!(saved.terms_accepted_version, 1);
+        assert_eq!(saved.app_lock_pin_hash, "v1:salt:hash");
     }
 }
