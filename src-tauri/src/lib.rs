@@ -1,7 +1,15 @@
+pub mod audio;
+pub mod capture;
 pub mod security;
 pub mod storage;
 pub mod win32;
 
+use crate::audio::mixer::PcmAudioMixer;
+use crate::audio::sfx::synthesize_sfx;
+use crate::audio::wasapi::{list_capture_microphones, play_sfx_local, AudioDeviceInfo};
+use crate::capture::{
+    resolve_recordings_dir, RecordingController, RecordingStatusPayload, StartRecordingRequest,
+};
 use crate::security::legal::{
     get_legal_documents, hash_pin, verify_pin, LegalInfo, CURRENT_POLICY_VERSION,
 };
@@ -11,7 +19,7 @@ use crate::security::license::{
     ProEntitlements, TrialAnchor,
 };
 use crate::storage::decks::{CalloutDeck, DeckStore};
-use crate::storage::settings::{AppSettings, SettingsStore};
+use crate::storage::settings::{AppSettings, SettingsStore, SfxStyle};
 use crate::win32::affinity::AffinityStatus;
 use crate::win32::hit_test::{apply_overlay_styles, HitTestRouter, ScreenRect};
 use crate::win32::hotkeys::{default_hotkey_bindings, HotkeyBinding};
@@ -28,6 +36,9 @@ pub struct AppState {
     pub settings_store: Mutex<SettingsStore>,
     pub deck_store: Mutex<DeckStore>,
     pub overlay_manager: Mutex<OverlayManager>,
+    pub recording_controller: Mutex<RecordingController>,
+    pub recording_active: Arc<AtomicBool>,
+    pub recording_mixer: Arc<PcmAudioMixer>,
     pub hit_test_router: Arc<Mutex<HitTestRouter>>,
     pub overlay_armed: Arc<AtomicBool>,
     pub hud_hwnd: Arc<AtomicIsize>,
@@ -39,6 +50,9 @@ impl AppState {
     pub fn from_default_dirs() -> Self {
         let root = storage::default_app_data_dir();
         let overlay = OverlayManager::new();
+        let recorder = RecordingController::new();
+        let recording_active = recorder.active_flag();
+        let recording_mixer = recorder.mixer_handle();
         let hit_test_router = overlay.router_handle();
         let overlay_armed = overlay.armed_flag();
         let hud_hwnd = overlay.hud_hwnd_handle();
@@ -48,6 +62,9 @@ impl AppState {
             settings_store: Mutex::new(SettingsStore::new(root.clone())),
             deck_store: Mutex::new(DeckStore::new(root.join("decks"))),
             overlay_manager: Mutex::new(overlay),
+            recording_controller: Mutex::new(recorder),
+            recording_active,
+            recording_mixer,
             hit_test_router,
             overlay_armed,
             hud_hwnd,
@@ -548,6 +565,120 @@ fn get_default_hotkeys() -> Vec<HotkeyBinding> {
     default_hotkey_bindings()
 }
 
+#[tauri::command]
+async fn start_recording(
+    request: StartRecordingRequest,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingStatusPayload, String> {
+    let settings = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        store.load()
+    };
+    let mut controller = state
+        .recording_controller
+        .lock()
+        .map_err(|_| "Recording controller lock poisoned".to_string())?;
+    controller.start(&app, request, settings)
+}
+
+#[tauri::command]
+fn pause_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingStatusPayload, String> {
+    let mut controller = state
+        .recording_controller
+        .lock()
+        .map_err(|_| "Recording controller lock poisoned".to_string())?;
+    controller.pause(&app)
+}
+
+#[tauri::command]
+fn resume_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingStatusPayload, String> {
+    let mut controller = state
+        .recording_controller
+        .lock()
+        .map_err(|_| "Recording controller lock poisoned".to_string())?;
+    controller.resume(&app)
+}
+
+#[tauri::command]
+async fn stop_recording(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let mut controller = state
+        .recording_controller
+        .lock()
+        .map_err(|_| "Recording controller lock poisoned".to_string())?;
+    let path = controller.stop(&app)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_recording_status(state: State<'_, AppState>) -> Result<RecordingStatusPayload, String> {
+    let controller = state
+        .recording_controller
+        .lock()
+        .map_err(|_| "Recording controller lock poisoned".to_string())?;
+    Ok(controller.status())
+}
+
+#[tauri::command]
+fn play_sfx(style: SfxStyle, state: State<'_, AppState>) -> Result<(), String> {
+    let samples = synthesize_sfx(style);
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let (volume, include_in_recording) = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        let s = store.load();
+        (s.pop_sfx_volume, s.include_app_sfx_in_recording)
+    };
+
+    if include_in_recording && state.recording_active.load(Ordering::Acquire) {
+        state.recording_mixer.enqueue_sfx(samples.clone(), volume);
+    }
+    play_sfx_local(samples, volume);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_audio_devices() -> Vec<AudioDeviceInfo> {
+    list_capture_microphones()
+}
+
+#[tauri::command]
+fn open_recordings_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let configured_dir = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        store.load().recordings_dir
+    };
+    let dir = resolve_recordings_dir(&configured_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create recordings folder {}: {e}", dir.display()))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer at {}: {e}", dir.display()))?;
+    }
+
+    Ok(dir.to_string_lossy().to_string())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(AppState::from_default_dirs())
@@ -606,6 +737,14 @@ pub fn run() {
             list_windows,
             get_affinity_status,
             get_default_hotkeys,
+            start_recording,
+            pause_recording,
+            resume_recording,
+            stop_recording,
+            get_recording_status,
+            play_sfx,
+            list_audio_devices,
+            open_recordings_folder,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SmartCast Desktop");

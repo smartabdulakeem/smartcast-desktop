@@ -619,6 +619,9 @@ fn handle_tray_menu_action(app: &AppHandle, action_id: &str) {
         }
         TRAY_MENU_QUIT => {
             if let Some(state) = app.try_state::<crate::AppState>() {
+                if let Ok(mut recorder) = state.recording_controller.lock() {
+                    recorder.stop_silently();
+                }
                 if let Ok(mut overlay) = state.overlay_manager.lock() {
                     let _ = overlay.disarm(app);
                 }
