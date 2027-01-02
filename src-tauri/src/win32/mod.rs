@@ -1,9 +1,15 @@
 pub mod affinity;
+pub mod draw_hook;
 pub mod hit_test;
 pub mod hotkeys;
 pub mod monitors;
 
+use crate::storage::settings::{DrawTriggerMode, HoldToDrawKey};
 use crate::win32::affinity::{apply_exclude_from_capture, AffinityStatus};
+use crate::win32::draw_hook::{
+    query_modifier_keys, DrawHookManager, DrawHookState, HoldDrawStatePayload, EVENT_DRAW_POINTER,
+    EVENT_HOLD_DRAW_STATE,
+};
 use crate::win32::hit_test::{
     apply_overlay_styles, enforce_overlay_z_order, get_cursor_pos, set_window_physical_bounds,
     should_apply_overlay_decision, HitTestRouter, PassthroughDecision, PhysicalRect, ScreenRect,
@@ -67,12 +73,15 @@ pub struct OverlayStatePayload {
 /// and the background `HotkeyManager`.
 pub struct OverlayManager {
     router: Arc<Mutex<HitTestRouter>>,
+    draw_hook_state: Arc<DrawHookState>,
     armed: Arc<AtomicBool>,
     hud_hwnd: Arc<AtomicIsize>,
+    stage_hwnd: Arc<AtomicIsize>,
     hit_test_resync: Arc<AtomicBool>,
     affinity_status: Arc<Mutex<AffinityStatus>>,
     hit_test_stop: Arc<AtomicBool>,
     hit_test_thread: Option<JoinHandle<()>>,
+    draw_hook_manager: Option<DrawHookManager>,
     hotkey_manager: Option<HotkeyManager>,
     active_monitor: Option<MonitorInfo>,
 }
@@ -87,14 +96,17 @@ impl OverlayManager {
     pub fn new() -> Self {
         Self {
             router: Arc::new(Mutex::new(HitTestRouter::new())),
+            draw_hook_state: Arc::new(DrawHookState::new()),
             armed: Arc::new(AtomicBool::new(false)),
             hud_hwnd: Arc::new(AtomicIsize::new(0)),
+            stage_hwnd: Arc::new(AtomicIsize::new(0)),
             hit_test_resync: Arc::new(AtomicBool::new(false)),
             affinity_status: Arc::new(Mutex::new(AffinityStatus::FallbackAutoHide {
                 reason: "Overlay is not armed yet".to_string(),
             })),
             hit_test_stop: Arc::new(AtomicBool::new(false)),
             hit_test_thread: None,
+            draw_hook_manager: None,
             hotkey_manager: None,
             active_monitor: None,
         }
@@ -104,12 +116,24 @@ impl OverlayManager {
         Arc::clone(&self.router)
     }
 
+    pub fn draw_hook_state_handle(&self) -> Arc<DrawHookState> {
+        Arc::clone(&self.draw_hook_state)
+    }
+
     pub fn armed_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.armed)
     }
 
     pub fn hud_hwnd_handle(&self) -> Arc<AtomicIsize> {
         Arc::clone(&self.hud_hwnd)
+    }
+
+    pub fn stage_hwnd_handle(&self) -> Arc<AtomicIsize> {
+        Arc::clone(&self.stage_hwnd)
+    }
+
+    pub fn set_draw_trigger_config(&self, mode: DrawTriggerMode, key: HoldToDrawKey) {
+        self.draw_hook_state.set_config(mode, key);
     }
 
     pub fn hit_test_resync_handle(&self) -> Arc<AtomicBool> {
@@ -152,6 +176,7 @@ impl OverlayManager {
     }
 
     pub fn set_draw_mode(&self, enabled: bool) -> Result<(), String> {
+        self.draw_hook_state.set_draw_mode(enabled);
         let mut router = self
             .router
             .lock()
@@ -161,6 +186,7 @@ impl OverlayManager {
     }
 
     pub fn set_live_writer_focused(&self, focused: bool) -> Result<(), String> {
+        self.draw_hook_state.set_live_writer_focused(focused);
         let mut router = self
             .router
             .lock()
@@ -245,11 +271,13 @@ impl OverlayManager {
         }
         let _ = enforce_overlay_z_order(stage_hwnd, hud_hwnd);
 
-        // 5. Start 60 Hz GetCursorPos hit-test thread (runs ONLY while armed)
+        // 5. Start 60 Hz GetCursorPos hit-test + hold-draw indicator thread (runs ONLY while armed)
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
         let thread_router = Arc::clone(&self.router);
+        let thread_draw_state = Arc::clone(&self.draw_hook_state);
         let thread_resync = Arc::clone(&self.hit_test_resync);
+        let app_for_hold_state = app.clone();
         thread_resync.store(false, Ordering::Release);
         let monitor_origin = (target_monitor.x, target_monitor.y);
         let monitor_scale = target_monitor.scale_factor;
@@ -258,8 +286,22 @@ impl OverlayManager {
             .name("smartcast-hit-test".to_string())
             .spawn(move || {
                 let mut last_decision: Option<PassthroughDecision> = None;
+                let mut last_hold_armed = false;
 
                 while !thread_stop.load(Ordering::Acquire) {
+                    let (shift, alt, ctrl) = query_modifier_keys();
+                    let next_hold_armed =
+                        thread_draw_state.is_currently_armed_for_keys(shift, alt, ctrl);
+                    if next_hold_armed != last_hold_armed {
+                        last_hold_armed = next_hold_armed;
+                        let _ = app_for_hold_state.emit(
+                            EVENT_HOLD_DRAW_STATE,
+                            HoldDrawStatePayload {
+                                active: next_hold_armed,
+                            },
+                        );
+                    }
+
                     if let Some((cx, cy)) = get_cursor_pos() {
                         let decision = thread_router
                             .lock()
@@ -303,6 +345,27 @@ impl OverlayManager {
                 format!("Failed to start hit-test thread: {err}")
             })?;
 
+        // 5b. Start OS-level WH_MOUSE_LL drawing intercept (0% leaked clicks to underlying apps)
+        let app_for_draw_ptr = app.clone();
+        let draw_hook_manager = match DrawHookManager::start(
+            Arc::clone(&self.draw_hook_state),
+            Arc::clone(&self.router),
+            target_rect,
+            monitor_scale,
+            move |ev| {
+                let _ = app_for_draw_ptr.emit(EVENT_DRAW_POINTER, ev);
+            },
+        ) {
+            Ok(mgr) => Some(mgr),
+            Err(err) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = hit_test_thread.join();
+                let _ = hud_window.destroy();
+                let _ = stage_window.destroy();
+                return Err(err);
+            }
+        };
+
         // 6. Start global Win32 hotkey manager (`Ctrl+Shift+*` + `Ctrl+Shift+M` dashboard opener)
         let app_for_hotkeys = app.clone();
         let app_for_dashboard = app.clone();
@@ -320,7 +383,10 @@ impl OverlayManager {
         ) {
             Ok(manager) => manager,
             Err(err) => {
-                // Roll back thread & windows cleanly so nothing leaks on hotkey startup failure.
+                // Roll back threads, hook & windows cleanly so nothing leaks on hotkey startup failure.
+                if let Some(mut hook) = draw_hook_manager {
+                    hook.stop();
+                }
                 stop_flag.store(true, Ordering::Release);
                 let _ = hit_test_thread.join();
                 let _ = hud_window.destroy();
@@ -331,12 +397,14 @@ impl OverlayManager {
 
         self.hit_test_stop = stop_flag;
         self.hit_test_thread = Some(hit_test_thread);
+        self.draw_hook_manager = draw_hook_manager;
         self.hotkey_manager = Some(hotkey_manager);
         if let Ok(mut guard) = self.affinity_status.lock() {
             *guard = affinity_status.clone();
         }
         self.active_monitor = Some(target_monitor.clone());
         self.hud_hwnd.store(hud_hwnd, Ordering::Release);
+        self.stage_hwnd.store(stage_hwnd, Ordering::Release);
         self.armed.store(true, Ordering::Release);
 
         let _ = app.emit(
@@ -355,11 +423,16 @@ impl OverlayManager {
         })
     }
 
-    /// Disarms the overlay: stops the 60 Hz hit-test thread & global hotkeys, and destroys both overlay windows.
+    /// Disarms the overlay: stops the 60 Hz hit-test thread, mouse hook & global hotkeys, and destroys both overlay windows.
     pub fn disarm(&mut self, app: &AppHandle) -> Result<(), String> {
         self.hit_test_stop.store(true, Ordering::Release);
         self.armed.store(false, Ordering::Release);
         self.hud_hwnd.store(0, Ordering::Release);
+        self.stage_hwnd.store(0, Ordering::Release);
+
+        if let Some(mut hook) = self.draw_hook_manager.take() {
+            hook.stop();
+        }
 
         if let Some(handle) = self.hit_test_thread.take() {
             let _ = handle.join();
@@ -379,6 +452,7 @@ impl OverlayManager {
         if let Ok(mut router) = self.router.lock() {
             router.reset();
         }
+        self.draw_hook_state.reset_session();
 
         self.active_monitor = None;
 
@@ -400,6 +474,10 @@ impl Drop for OverlayManager {
         self.hit_test_stop.store(true, Ordering::Release);
         self.armed.store(false, Ordering::Release);
         self.hud_hwnd.store(0, Ordering::Release);
+        self.stage_hwnd.store(0, Ordering::Release);
+        if let Some(mut hook) = self.draw_hook_manager.take() {
+            hook.stop();
+        }
         if let Some(handle) = self.hit_test_thread.take() {
             let _ = handle.join();
         }
@@ -620,6 +698,7 @@ fn handle_tray_menu_action(app: &AppHandle, action_id: &str) {
         TRAY_MENU_QUIT => {
             if let Some(state) = app.try_state::<crate::AppState>() {
                 state.phone_cam_manager.stop();
+                state.split_cam_manager.stop();
                 if let Ok(mut recorder) = state.recording_controller.lock() {
                     recorder.stop_silently();
                 }

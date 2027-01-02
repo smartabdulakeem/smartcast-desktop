@@ -10,7 +10,10 @@ import type {
   CameraLayoutMode,
   CaptureTargetMode,
   ProEntitlements,
+  ReactContentFit,
+  ReactLayout,
   SfxStyle,
+  StudioMode,
 } from '../core/types';
 
 // ---------------------------------------------------------------------------
@@ -106,6 +109,26 @@ export interface StartRecordingRequest {
   targetMode: CaptureTargetMode;
   windowHwnd: number | null;
   customRegion: CropRect | null;
+  studioMode?: StudioMode;
+  reactLayout?: ReactLayout;
+  reactSplitFraction?: number;
+  reactSwapPanes?: boolean;
+  reactContentFit?: ReactContentFit;
+}
+
+export interface DrawPointerPayload {
+  phase: 'down' | 'move' | 'up';
+  x: number;
+  y: number;
+}
+
+export interface HoldDrawStatePayload {
+  active: boolean;
+}
+
+export interface SplitCamFeedInfo {
+  ingestWsUrl: string;
+  previewWsUrl: string;
 }
 
 export interface RecordingStatusPayload {
@@ -113,6 +136,7 @@ export interface RecordingStatusPayload {
   elapsedMs: number;
   outputPath: string | null;
   hardwareEncoder: boolean;
+  targetNotice?: string | null;
 }
 
 export interface MicRmsPayload {
@@ -199,6 +223,9 @@ export const RUST_EVENTS = {
   MIC_RMS: 'smartcast://mic-rms',
   WEBRTC_SIGNAL: 'smartcast://webrtc-signal',
   PHONE_CAM_STATUS: 'smartcast://phone-cam-status',
+  DRAW_POINTER: 'smartcast://draw-pointer',
+  HOLD_DRAW_STATE: 'smartcast://hold-draw-state',
+  SPLIT_CAM_FEED: 'smartcast://split-cam-feed',
 } as const;
 
 export const SYNC_EVENTS = {
@@ -254,6 +281,8 @@ export type CalloutCmdSync =
 
 export interface CameraRectSync {
   visible: boolean;
+  hasLiveFrame?: boolean;
+  waitingLabel?: string | null;
   rect: ScreenRect | null;
   layoutMode: CameraLayoutMode;
   scale: number;
@@ -336,6 +365,10 @@ export const api = {
   getPhoneBridgeStatus: () => invoke<PhoneSessionInfo | null>('get_phone_bridge_status'),
   sendWebrtcSignal: (payload: Record<string, unknown>) =>
     invoke<void>('send_webrtc_signal', { payload }),
+
+  startSplitCamFeed: () => invoke<SplitCamFeedInfo>('start_split_cam_feed'),
+  stopSplitCamFeed: () => invoke<void>('stop_split_cam_feed'),
+  getSplitCamFeed: () => invoke<SplitCamFeedInfo | null>('get_split_cam_feed'),
 
   openDashboard: () => invoke<void>('open_dashboard'),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),

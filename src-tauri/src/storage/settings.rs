@@ -168,6 +168,44 @@ pub enum CameraSourceMode {
     UsbBridge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawTriggerMode {
+    HoldKeyWhileDrawOn,
+    ToggleLockOrHoldKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldToDrawKey {
+    Shift,
+    Alt,
+    AltShift,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioMode {
+    Tutorial,
+    ReactPodcast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactLayout {
+    SideBySide,
+    StackedVertical,
+    OverlayPip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactContentFit {
+    Fit,
+    Fill,
+}
+
 /// Complete SmartCast Desktop settings model with 1:1 parity to Android `AppSettings.kt`
 /// plus Desktop capture target, camera source, device routing, and local PIN hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,6 +277,15 @@ pub struct AppSettings {
     pub selected_camera_device_id: String,
     pub selected_mic_device_id: String,
     pub recordings_dir: String,
+
+    // 7. SmartCast v1.1.0 Hold-to-Draw & React / Podcast Studio Mode
+    pub draw_trigger_mode: DrawTriggerMode,
+    pub hold_to_draw_key: HoldToDrawKey,
+    pub studio_mode: StudioMode,
+    pub react_layout: ReactLayout,
+    pub react_split_fraction: f32,
+    pub react_swap_panes: bool,
+    pub react_content_fit: ReactContentFit,
 }
 
 impl Default for AppSettings {
@@ -310,6 +357,15 @@ impl Default for AppSettings {
             selected_camera_device_id: String::new(),
             selected_mic_device_id: String::new(),
             recordings_dir: String::new(),
+
+            // 7. SmartCast v1.1.0 Hold-to-Draw & React / Podcast Studio Mode
+            draw_trigger_mode: DrawTriggerMode::HoldKeyWhileDrawOn,
+            hold_to_draw_key: HoldToDrawKey::Shift,
+            studio_mode: StudioMode::Tutorial,
+            react_layout: ReactLayout::SideBySide,
+            react_split_fraction: 0.50,
+            react_swap_panes: false,
+            react_content_fit: ReactContentFit::Fit,
         }
     }
 }
@@ -348,6 +404,7 @@ impl AppSettings {
         copy.edge_pill_opacity = clamp_finite(copy.edge_pill_opacity, 0.2, 1.0, 0.65);
         copy.countdown_seconds = snap_to_nearest(copy.countdown_seconds, &ALLOWED_COUNTDOWN_SECONDS);
         copy.camera_split_fraction = clamp_finite(copy.camera_split_fraction, 0.30, 0.65, 0.45);
+        copy.react_split_fraction = clamp_finite(copy.react_split_fraction, 0.30, 0.70, 0.50);
         copy.terms_accepted_version = copy.terms_accepted_version.max(0);
         copy.first_launch_epoch_ms = copy.first_launch_epoch_ms.max(0);
         copy.cached_cloud_expires_at_epoch_ms = copy.cached_cloud_expires_at_epoch_ms.max(0);
@@ -365,6 +422,7 @@ impl AppSettings {
         copy.app_lock_enabled = false;
         copy.camera_layout_mode = CameraLayoutMode::Bubble;
         copy.camera_background_mode = BackgroundMode::Original;
+        copy.studio_mode = StudioMode::Tutorial;
         if copy.default_card_theme == CardTheme::TajweedGold {
             copy.default_card_theme = CardTheme::DarkGlass;
         }
@@ -715,5 +773,49 @@ mod tests {
         // Corrupt JSON falls back cleanly to defaults
         fs::write(tmp.0.join("settings.json"), "{not-valid-json").expect("write corrupt json");
         assert_eq!(store.load(), AppSettings::default());
+    }
+
+    #[test]
+    fn test_settings_v1_1_defaults_clamping_backward_compat_and_pro_reset() {
+        // Old v1.0.1 JSON without v1.1.0 fields must deserialize cleanly with new defaults
+        let legacy_json = r#"{
+            "fadeHoldSeconds": 3.5,
+            "captureTargetMode": "window",
+            "cameraSourceMode": "wifi_qr"
+        }"#;
+        let parsed = serde_json::from_str::<AppSettings>(legacy_json)
+            .expect("legacy v1.0.1 settings must deserialize")
+            .clamped();
+        assert!((parsed.fade_hold_seconds - 3.5).abs() < 1e-5);
+        assert_eq!(parsed.capture_target_mode, CaptureTargetMode::Window);
+        assert_eq!(parsed.draw_trigger_mode, DrawTriggerMode::HoldKeyWhileDrawOn);
+        assert_eq!(parsed.hold_to_draw_key, HoldToDrawKey::Shift);
+        assert_eq!(parsed.studio_mode, StudioMode::Tutorial);
+        assert_eq!(parsed.react_layout, ReactLayout::SideBySide);
+        assert!((parsed.react_split_fraction - 0.50).abs() < 1e-5);
+        assert!(!parsed.react_swap_panes);
+        assert_eq!(parsed.react_content_fit, ReactContentFit::Fit);
+
+        // Clamping for react_split_fraction
+        let mut s = AppSettings::default();
+        s.react_split_fraction = 0.95;
+        assert!((s.clamped().react_split_fraction - 0.70).abs() < 1e-5);
+        s.react_split_fraction = 0.05;
+        assert!((s.clamped().react_split_fraction - 0.30).abs() < 1e-5);
+        s.react_split_fraction = f32::NAN;
+        assert!((s.clamped().react_split_fraction - 0.50).abs() < 1e-5);
+
+        // Pro reset reverts studio_mode to Tutorial while preserving Free hold-to-draw settings
+        s.studio_mode = StudioMode::ReactPodcast;
+        s.react_layout = ReactLayout::StackedVertical;
+        s.draw_trigger_mode = DrawTriggerMode::ToggleLockOrHoldKey;
+        s.hold_to_draw_key = HoldToDrawKey::Alt;
+        let after_pro_reset = s.reset_pro_only_fields();
+        assert_eq!(after_pro_reset.studio_mode, StudioMode::Tutorial);
+        assert_eq!(
+            after_pro_reset.draw_trigger_mode,
+            DrawTriggerMode::ToggleLockOrHoldKey
+        );
+        assert_eq!(after_pro_reset.hold_to_draw_key, HoldToDrawKey::Alt);
     }
 }

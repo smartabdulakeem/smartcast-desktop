@@ -8,7 +8,9 @@ import type {
   CameraRingStyle,
   CameraShape,
   CaptureTargetMode,
+  DrawTriggerMode,
   EdgeSide,
+  HoldToDrawKey,
   ProEntitlements,
 } from '../../core/types';
 import {
@@ -19,6 +21,7 @@ import {
   type ScreenRect,
   type WindowTargetInfo,
 } from '../../shared/ipc';
+import { stripFocusMarkersForPreview } from './synced-controls';
 
 export interface QuickPanelCallbacks {
   onSelectTool: (tool: AnnotationTool) => void;
@@ -154,9 +157,9 @@ export class QuickPanelController {
         <div class="hud-section-head">
           <span>Annotation Tools (13)</span>
           <div style="display:flex;gap:4px;">
-            <button type="button" class="hud-chip ${this.pinMode ? 'active' : ''}" data-act="pin" title="Pin strokes">📌</button>
-            <button type="button" class="hud-chip" data-act="undo" title="Undo stroke">↶</button>
-            <button type="button" class="hud-chip" data-act="clear" title="Clear all">🗑</button>
+            <button type="button" class="hud-chip ${this.pinMode ? 'active' : ''}" data-act="pin" title="Pin strokes" aria-label="Pin strokes">📌</button>
+            <button type="button" class="hud-chip" data-act="undo" title="Undo stroke" aria-label="Undo stroke">↶</button>
+            <button type="button" class="hud-chip" data-act="clear" title="Clear all" aria-label="Clear all drawings">🗑</button>
           </div>
         </div>
         <div class="hud-tools-grid">
@@ -171,9 +174,22 @@ export class QuickPanelController {
         <div class="hud-swatches">
           ${STROKE_COLOR_PRESETS.map(
             (c) => `
-            <button type="button" class="hud-swatch ${this.activeColorArgb === c.argb ? 'active' : ''}" data-color="${c.argb}" style="background:${c.hex}" title="${c.label}"></button>`,
+            <button type="button" class="hud-swatch ${this.activeColorArgb === c.argb ? 'active' : ''}" data-color="${c.argb}" style="background:${c.hex}" title="${c.label}" aria-label="${c.label} stroke color"></button>`,
           ).join('')}
-          <input type="range" min="2" max="14" step="1" value="${Math.round(this.strokeWidthDp)}" data-act="width" style="flex:1;margin-left:4px;" title="Stroke width" />
+          <input type="range" min="2" max="14" step="1" value="${Math.round(this.strokeWidthDp)}" data-act="width" style="flex:1;margin-left:4px;" title="Stroke width" aria-label="Stroke width" />
+          <span data-width-val style="font-size:10px;color:#cbd5e1;min-width:26px;text-align:right;font-variant-numeric:tabular-nums;">${Math.round(this.strokeWidthDp)}px</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,0.12);">
+          <select class="sc-select" data-act="draw-trigger-sel" style="padding:3px 6px;font-size:11px;flex:1;" title="Drawing Mouse Behavior">
+            <option value="hold_key_while_draw_on" ${this.settings.drawTriggerMode === 'hold_key_while_draw_on' ? 'selected' : ''}>Mode: Hold Key</option>
+            <option value="toggle_lock_or_hold_key" ${this.settings.drawTriggerMode === 'toggle_lock_or_hold_key' ? 'selected' : ''}>Mode: Lock Screen</option>
+          </select>
+          <select class="sc-select" data-act="hold-key-sel" style="padding:3px 6px;font-size:11px;width:96px;" title="Hold-to-Draw Key">
+            <option value="shift" ${this.settings.holdToDrawKey === 'shift' ? 'selected' : ''}>Key: Shift</option>
+            <option value="alt" ${this.settings.holdToDrawKey === 'alt' ? 'selected' : ''}>Key: Alt</option>
+            <option value="alt_shift" ${this.settings.holdToDrawKey === 'alt_shift' ? 'selected' : ''}>Alt+Shift</option>
+            <option value="off" ${this.settings.holdToDrawKey === 'off' ? 'selected' : ''}>Key: Off</option>
+          </select>
         </div>
       </div>
 
@@ -187,7 +203,7 @@ export class QuickPanelController {
             .map(
               (m) => `
             <button type="button" class="hud-chip ${this.settings.captureTargetMode === m ? 'active' : ''}" data-cap-mode="${m}">
-              ${m === 'monitor' ? '🖥 Monitor' : m === 'window' ? '🗔 Window' : '✂ Region'}
+              ${m === 'monitor' ? '🖥 Desktop' : m === 'window' ? '🔒 App-Locked' : '✂ Region'}
             </button>`,
             )
             .join('')}
@@ -246,7 +262,7 @@ export class QuickPanelController {
                 ${(activeDeck?.cards ?? [])
                   .map(
                     (c, idx) =>
-                      `<button type="button" class="hud-deck-card-btn" dir="auto" data-card-idx="${idx}">${idx + 1}. ${escapeHtml(c.text)}</button>`,
+                      `<button type="button" class="hud-deck-card-btn" dir="auto" data-card-idx="${idx}">${idx + 1}. ${escapeHtml(stripFocusMarkersForPreview(c.text))}</button>`,
                   )
                   .join('')}
               </div>
@@ -354,7 +370,25 @@ export class QuickPanelController {
       ?.addEventListener('input', (e) => {
         const v = Number((e.target as HTMLInputElement).value);
         this.strokeWidthDp = v;
+        const valEl = this.el.querySelector<HTMLSpanElement>('[data-width-val]');
+        if (valEl) valEl.textContent = `${Math.round(v)}px`;
         this.callbacks.onSelectStrokeWidth(v);
+      });
+
+    this.el
+      .querySelector<HTMLSelectElement>('[data-act="draw-trigger-sel"]')
+      ?.addEventListener('change', (e) => {
+        this.callbacks.onUpdateSettingsPatch({
+          drawTriggerMode: (e.target as HTMLSelectElement).value as DrawTriggerMode,
+        });
+      });
+
+    this.el
+      .querySelector<HTMLSelectElement>('[data-act="hold-key-sel"]')
+      ?.addEventListener('change', (e) => {
+        this.callbacks.onUpdateSettingsPatch({
+          holdToDrawKey: (e.target as HTMLSelectElement).value as HoldToDrawKey,
+        });
       });
 
     this.el.querySelector('[data-act="pin"]')?.addEventListener('click', () => {

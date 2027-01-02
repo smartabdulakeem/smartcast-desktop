@@ -15,6 +15,7 @@ import {
   SYNC_EVENTS,
   type CameraRectSync,
   type PhoneCamStatusPayload,
+  type RecordingStatusPayload,
   type ScreenRect,
 } from '../../shared/ipc';
 import { LazyAiSegmenter } from './ai-segmenter';
@@ -46,6 +47,9 @@ export class CameraStageController {
   private readonly statusHintEl: HTMLDivElement;
 
   private visible = false;
+  private hasLiveFrame = false;
+  private waitingLabel: string | null = null;
+  private recordingActive = false;
   private scale = 1.0;
   private layoutMode: CameraLayoutMode;
   private lastReactionLayout: CameraLayoutMode = 'half_top';
@@ -61,6 +65,13 @@ export class CameraStageController {
   private nativeDecoding = false;
   private nativeStreamActive = false;
   private segmenter: LazyAiSegmenter | null = null;
+
+  // React / Podcast Split-Screen Loopback Frame Pump
+  private splitFeedWsUrl: string | null = null;
+  private splitFeedSocket: WebSocket | null = null;
+  private splitPumpTimer: number | null = null;
+  private splitCanvas: HTMLCanvasElement | null = null;
+  private splitCtx: CanvasRenderingContext2D | null = null;
 
   private dragging = false;
   private dragStartX = 0;
@@ -106,7 +117,22 @@ export class CameraStageController {
 
     this.statusHintEl = document.createElement('div');
     this.statusHintEl.className = 'stage-camera-placeholder';
-    this.statusHintEl.textContent = 'Connecting camera…';
+    this.statusHintEl.style.display = 'none';
+
+    const markVideoLive = () => {
+      if (!this.visible) return;
+      if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0 && !this.hasLiveFrame) {
+        this.hasLiveFrame = true;
+        this.waitingLabel = null;
+        this.syncShellVisibility();
+        this.syncAiSegmenter();
+        this.syncSplitPump();
+        this.publishRect();
+      }
+    };
+    this.videoEl.addEventListener('loadeddata', markVideoLive);
+    this.videoEl.addEventListener('playing', markVideoLive);
+    this.videoEl.addEventListener('resize', markVideoLive);
 
     this.frameEl.append(
       this.videoEl,
@@ -156,7 +182,61 @@ export class CameraStageController {
       }
       this.syncAiSegmenter();
       this.applyGeometryAndStyle();
+      this.syncShellVisibility();
+      this.syncSplitPump();
       this.publishRect();
+    }
+  }
+
+  handleRecordingStatus(status: RecordingStatusPayload): void {
+    const nextActive = status.state === 'recording' || status.state === 'paused';
+    if (this.recordingActive !== nextActive) {
+      this.recordingActive = nextActive;
+      this.syncShellVisibility();
+      this.publishRect();
+    }
+  }
+
+  setSplitFeedTarget(wsUrl: string | null): void {
+    if (this.splitFeedWsUrl === wsUrl) return;
+    this.splitFeedWsUrl = wsUrl;
+    this.syncShellVisibility();
+    this.syncSplitPump();
+    this.publishRect();
+  }
+
+  private isSplitUnobstructedMode(): boolean {
+    return (
+      this.settings.studioMode === 'react_podcast' &&
+      this.settings.reactLayout !== 'overlay_pip' &&
+      this.entitlements.canUseReactionCamera
+    );
+  }
+
+  /**
+   * Keeps `viewer-stage` 100% free of blank/waiting camera circles (waiting feedback lives strictly
+   * inside invisible `presenter-hud`) and hides the floating bubble during React Split-Screen mode
+   * so the desktop video you are reacting to stays completely unobstructed.
+   */
+  private syncShellVisibility(): void {
+    const showOnStage =
+      this.visible && this.hasLiveFrame && !this.isSplitUnobstructedMode();
+    if (showOnStage) {
+      this.shellEl.style.display = 'block';
+      this.shellEl.style.visibility = 'visible';
+      this.shellEl.style.opacity = '1';
+      this.shellEl.style.pointerEvents = 'auto';
+    } else if (this.visible) {
+      // Keep media elements mounted & decoding while completely invisible to screen capture
+      this.shellEl.style.display = 'block';
+      this.shellEl.style.visibility = 'hidden';
+      this.shellEl.style.opacity = '0';
+      this.shellEl.style.pointerEvents = 'none';
+    } else {
+      this.shellEl.style.display = 'none';
+      this.shellEl.style.visibility = 'hidden';
+      this.shellEl.style.opacity = '0';
+      this.shellEl.style.pointerEvents = 'none';
     }
   }
 
@@ -164,15 +244,20 @@ export class CameraStageController {
     if (this.visible === visible) return;
     this.visible = visible;
     if (visible) {
-      this.shellEl.style.display = 'block';
       this.applyGeometryAndStyle();
+      this.syncShellVisibility();
       await this.startActiveSource();
       this.syncAiSegmenter();
+      this.syncSplitPump();
       this.publishRect();
     } else {
+      this.clearRemoteSplitFrame();
+      this.stopSplitPump();
       this.teardownSources();
       this.disposeSegmenter();
-      this.shellEl.style.display = 'none';
+      this.hasLiveFrame = false;
+      this.waitingLabel = null;
+      this.syncShellVisibility();
       this.publishRect();
     }
   }
@@ -281,18 +366,28 @@ export class CameraStageController {
       }
     } else if (!status.connected && this.nativeStreamActive) {
       this.closeNativeFrameSocket();
+      this.hasLiveFrame = false;
       if (this.visible) {
-        this.statusHintEl.textContent =
+        this.waitingLabel =
           this.settings.cameraSourceMode === 'wifi_qr'
             ? 'Waiting for Wi-Fi / Hotspot Phone…'
             : 'Waiting for USB Android…';
-        this.statusHintEl.style.display = 'flex';
+        this.syncShellVisibility();
+        this.clearRemoteSplitFrame();
+        this.publishRect();
       }
     }
   }
 
   getInteractiveRect(): ScreenRect | null {
-    if (!this.visible || this.shellEl.style.display === 'none') return null;
+    if (
+      !this.visible ||
+      !this.hasLiveFrame ||
+      this.isSplitUnobstructedMode() ||
+      this.shellEl.style.display === 'none'
+    ) {
+      return null;
+    }
     // Half-screen layouts are controlled via the invisible split handle in presenter-hud
     if (this.layoutMode === 'half_top' || this.layoutMode === 'half_bottom') {
       return null;
@@ -308,17 +403,21 @@ export class CameraStageController {
 
   private async startActiveSource(): Promise<void> {
     this.teardownSources();
-    this.statusHintEl.style.display = 'flex';
+    this.hasLiveFrame = false;
+    this.statusHintEl.style.display = 'none';
 
     if (this.settings.cameraSourceMode === 'system') {
-      this.statusHintEl.textContent = 'Starting webcam…';
+      this.waitingLabel = 'Starting webcam…';
+      this.syncShellVisibility();
+      this.publishRect();
       await this.startSystemWebcam();
     } else {
-      const label =
+      this.waitingLabel =
         this.settings.cameraSourceMode === 'wifi_qr'
           ? 'Waiting for Wi-Fi / Hotspot Phone…'
           : 'Waiting for USB Android…';
-      this.statusHintEl.textContent = label;
+      this.syncShellVisibility();
+      this.publishRect();
       this.initPhonePeerReceiver();
       // Check if SmartCast Android is already connected natively (or viewer relay is ready)
       try {
@@ -336,7 +435,8 @@ export class CameraStageController {
 
   private async startSystemWebcam(): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
-      this.statusHintEl.textContent = 'Webcam unavailable';
+      this.waitingLabel = 'Webcam unavailable';
+      this.publishRect();
       return;
     }
     const is720 = this.settings.cameraResolution === 'p720';
@@ -360,10 +460,19 @@ export class CameraStageController {
       this.mediaStream = stream;
       this.videoEl.srcObject = stream;
       await this.videoEl.play().catch(() => {});
-      this.statusHintEl.style.display = 'none';
+      if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0) {
+        this.hasLiveFrame = true;
+        this.waitingLabel = null;
+      }
+      this.syncShellVisibility();
       this.syncAiSegmenter();
+      this.syncSplitPump();
+      this.publishRect();
     } catch {
-      this.statusHintEl.textContent = 'No webcam found';
+      this.hasLiveFrame = false;
+      this.waitingLabel = 'No webcam found';
+      this.syncShellVisibility();
+      this.publishRect();
     }
   }
 
@@ -378,8 +487,14 @@ export class CameraStageController {
       this.mediaStream = stream;
       this.videoEl.srcObject = stream;
       void this.videoEl.play().catch(() => {});
-      this.statusHintEl.style.display = 'none';
+      if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0) {
+        this.hasLiveFrame = true;
+        this.waitingLabel = null;
+      }
+      this.syncShellVisibility();
       this.syncAiSegmenter();
+      this.syncSplitPump();
+      this.publishRect();
     };
 
     pc.onicecandidate = (event) => {
@@ -395,8 +510,11 @@ export class CameraStageController {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
-        this.statusHintEl.textContent = 'Phone reconnecting…';
-        this.statusHintEl.style.display = 'flex';
+        this.hasLiveFrame = false;
+        this.waitingLabel = 'Phone reconnecting…';
+        this.syncShellVisibility();
+        this.clearRemoteSplitFrame();
+        this.publishRect();
       }
     };
 
@@ -422,8 +540,10 @@ export class CameraStageController {
         });
       }
     } catch {
-      this.statusHintEl.textContent = 'Retrying phone stream…';
-      this.statusHintEl.style.display = 'flex';
+      this.hasLiveFrame = false;
+      this.waitingLabel = 'Retrying phone stream…';
+      this.syncShellVisibility();
+      this.publishRect();
     }
   }
 
@@ -474,10 +594,15 @@ export class CameraStageController {
             }
             if (!this.nativeStreamActive) {
               this.nativeStreamActive = true;
+              this.hasLiveFrame = true;
+              this.waitingLabel = null;
               this.videoEl.style.display = 'none';
               this.nativeCanvasEl.style.display = 'block';
               this.statusHintEl.style.display = 'none';
+              this.syncShellVisibility();
               this.syncAiSegmenter();
+              this.syncSplitPump();
+              this.publishRect();
             }
             if (
               this.nativeCanvasEl.width !== bitmap.width ||
@@ -537,6 +662,183 @@ export class CameraStageController {
       this.mediaStream = null;
     }
     this.videoEl.srcObject = null;
+  }
+
+  private syncSplitPump(): void {
+    const shouldPump =
+      this.visible &&
+      this.hasLiveFrame &&
+      this.isSplitUnobstructedMode() &&
+      Boolean(this.splitFeedWsUrl);
+
+    if (!shouldPump) {
+      this.stopSplitPump();
+      return;
+    }
+
+    const wsUrl = this.splitFeedWsUrl!;
+    if (
+      !this.splitFeedSocket ||
+      (this.splitFeedSocket.readyState !== WebSocket.OPEN &&
+        this.splitFeedSocket.readyState !== WebSocket.CONNECTING)
+    ) {
+      this.closeSplitSocket();
+      try {
+        const ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+        this.splitFeedSocket = ws;
+      } catch {
+        this.splitFeedSocket = null;
+        return;
+      }
+    }
+
+    if (this.splitPumpTimer !== null) return;
+
+    const fps = Math.max(15, Math.min(30, this.settings.cameraFpsCap || 30));
+    const intervalMs = Math.round(1000 / fps);
+    this.splitPumpTimer = window.setInterval(() => {
+      this.pushOneSplitCameraFrame();
+    }, intervalMs);
+  }
+
+  private pushOneSplitCameraFrame(): void {
+    const ws = this.splitFeedSocket;
+    if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 0) {
+      return;
+    }
+
+    const useAi =
+      this.settings.cameraBackgroundMode !== 'original' &&
+      this.entitlements.canUseAiBackgroundRemoval &&
+      this.aiCanvasEl.width > 0 &&
+      this.aiCanvasEl.height > 0;
+
+    let src: CanvasImageSource | null = null;
+    let srcW = 0;
+    let srcH = 0;
+    let alreadyMirrored = false;
+
+    if (useAi) {
+      src = this.aiCanvasEl;
+      srcW = this.aiCanvasEl.width;
+      srcH = this.aiCanvasEl.height;
+      alreadyMirrored = true;
+    } else if (
+      this.nativeStreamActive &&
+      this.nativeCanvasEl.width > 0 &&
+      this.nativeCanvasEl.height > 0
+    ) {
+      src = this.nativeCanvasEl;
+      srcW = this.nativeCanvasEl.width;
+      srcH = this.nativeCanvasEl.height;
+    } else if (this.videoEl.videoWidth > 0 && this.videoEl.videoHeight > 0) {
+      src = this.videoEl;
+      srcW = this.videoEl.videoWidth;
+      srcH = this.videoEl.videoHeight;
+    }
+
+    if (!src || srcW <= 0 || srcH <= 0) return;
+
+    const maxDim = this.settings.cameraResolution === 'p720' ? 720 : 540;
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const outW = Math.max(64, Math.round(srcW * scale) & ~1);
+    const outH = Math.max(64, Math.round(srcH * scale) & ~1);
+
+    if (!this.splitCanvas) {
+      this.splitCanvas = document.createElement('canvas');
+      this.splitCtx = this.splitCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this.splitCtx) return;
+
+    if (this.splitCanvas.width !== outW || this.splitCanvas.height !== outH) {
+      this.splitCanvas.width = outW;
+      this.splitCanvas.height = outH;
+    }
+
+    const ctx = this.splitCtx;
+    ctx.save();
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, outW, outH);
+    if (this.settings.cameraMirror && !alreadyMirrored) {
+      ctx.translate(outW, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(src, 0, 0, outW, outH);
+    ctx.restore();
+
+    // Optional Presenter Name Badge baked cleanly into the split camera pane
+    const labelText = this.settings.presenterLabel.trim();
+    if (this.settings.presenterLabelEnabled && labelText.length > 0) {
+      ctx.save();
+      const fontSize = Math.max(14, Math.round(outH * 0.042));
+      ctx.font = `700 ${fontSize}px Segoe UI, sans-serif`;
+      const tw = ctx.measureText(labelText).width;
+      const padX = 14;
+      const pillW = tw + padX * 2;
+      const pillH = fontSize + 12;
+      const px = Math.round((outW - pillW) / 2);
+      const py = outH - pillH - 14;
+      ctx.fillStyle = 'rgba(10, 15, 30, 0.84)';
+      ctx.beginPath();
+      ctx.roundRect(px, py, pillW, pillH, pillH / 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(labelText, outW / 2, py + pillH / 2 + 1);
+      ctx.restore();
+    }
+
+    const img = ctx.getImageData(0, 0, outW, outH);
+    const packet = new Uint8Array(8 + img.data.byteLength);
+    const view = new DataView(packet.buffer);
+    view.setUint32(0, outW, true);
+    view.setUint32(4, outH, true);
+    packet.set(img.data, 8);
+    try {
+      ws.send(packet.buffer);
+    } catch {
+      // Ignore transient socket close
+    }
+  }
+
+  private clearRemoteSplitFrame(): void {
+    if (this.splitFeedSocket && this.splitFeedSocket.readyState === WebSocket.OPEN) {
+      try {
+        this.splitFeedSocket.send('clear');
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  private closeSplitSocket(): void {
+    if (this.splitFeedSocket) {
+      try {
+        this.splitFeedSocket.close();
+      } catch {
+        // Ignore
+      }
+      this.splitFeedSocket = null;
+    }
+  }
+
+  private stopSplitPump(): void {
+    if (this.splitPumpTimer !== null) {
+      clearInterval(this.splitPumpTimer);
+      this.splitPumpTimer = null;
+    }
+    this.closeSplitSocket();
+    if (this.splitCanvas) {
+      this.splitCanvas.width = 0;
+      this.splitCanvas.height = 0;
+      this.splitCanvas = null;
+      this.splitCtx = null;
+    }
   }
 
   private syncAiSegmenter(): void {
@@ -757,7 +1059,9 @@ export class CameraStageController {
         : null;
 
     const payload: CameraRectSync = {
-      visible: this.visible && rect !== null,
+      visible: this.visible && !this.isSplitUnobstructedMode() && rect !== null,
+      hasLiveFrame: this.hasLiveFrame,
+      waitingLabel: this.hasLiveFrame ? null : this.waitingLabel,
       rect,
       layoutMode: this.layoutMode,
       scale: this.scale,

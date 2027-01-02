@@ -1,0 +1,51 @@
+{
+  "product_id": "smartcast",
+  "product_name": "SmartCast Desktop",
+  "product_type": "desktop",
+  "platform": "windows-x64",
+  "version": "1.1.0",
+  "live_url": "https://smartstudioo.vercel.app/app.html?slug=smartcast",
+  "github_repo": "https://github.com/smartabdulakeem/smartcast-desktop",
+  "release_url": "https://github.com/smartabdulakeem/smartcast-desktop/releases/tag/v1.1.0",
+  "download_url": "https://github.com/smartabdulakeem/smartcast-desktop/releases/download/v1.1.0/SmartCast_1.1.0_x64-setup.exe",
+  "installer_size_bytes": 3376800,
+  "installer_sha256": "d3143c6f53eb84e73d8f0515b441277349d008ca5e612285f9bf3db34300ceba",
+  "companion_android_repo": "https://github.com/smartabdulakeem/presenter-recorder-android",
+  "smart_system": {
+    "enabled": true,
+    "app_id": "smartcast",
+    "sdk_type": "rust-firestore-rest-and-hmac",
+    "offline_lease_hours": 72,
+    "admin_decoupled": true
+  },
+  "merchant_routing": {
+    "gumroad": "https://abdulakee.gumroad.com",
+    "paystack": "https://smartstudioo.vercel.app/app.html?slug=smartcast",
+    "pricing_tiers": {
+      "free": "Core screen recorder, App-Locked WGC, 13-tool WH_MOUSE_LL annotations, customizable Hold-to-Draw, Arabic/Multilingual callout decks, and all 3 Phone Camera bridges (100% Free)",
+      "pro_lifetime": "NGN 20,000 Lifetime (3-Day Free Trial) — React / Podcast Split Studio, AI Background Removal, 6 Advanced Callout Animations + Loop, Tajweed Gold Theme, App PIN Lock (unified across Desktop & Android)"
+    }
+  },
+  "website_sync": {
+    "section": "software",
+    "slug": "smartcast",
+    "listed": true,
+    "counters_synced": true,
+    "legal_urls_verified": true
+  },
+  "gated_pipeline": {
+    "current_phase": 8,
+    "status": "completed",
+    "history": [
+      { "phase": 0, "name": "Runtime Diagnostics & Engine Integrity", "status": "passed", "date": "2027-01-02" },
+      { "phase": 1, "name": "Commercial UI/UX & Feature Completeness Audit", "status": "passed", "date": "2027-01-02" },
+      { "phase": 2, "name": "Code, Secret, Vulnerability, SBOM & OSS License Audit", "status": "passed", "date": "2027-01-02" },
+      { "phase": 3, "name": "Security Architecture & Anti-Tamper Hardening", "status": "passed", "date": "2027-01-02" },
+      { "phase": 4, "name": "Licensing, Smart System Access-Pass Gate & Telemetry", "status": "passed", "date": "2027-01-02" },
+      { "phase": 5, "name": "Marketing Assets & Conversion Copywriting", "status": "passed", "date": "2027-01-02" },
+      { "phase": 6, "name": "Legal Compliance Suite (NDPA 2023) & Merchant Audit", "status": "passed", "date": "2027-01-02" },
+      { "phase": 7, "name": "Platform Trust, SHA-256 Checksums & Local Install QA", "status": "passed", "date": "2027-01-02" },
+      { "phase": 8, "name": "GitHub v1.1.0 Release & Website Sync", "status": "passed", "date": "2027-01-02" }
+    ]
+  }
+}

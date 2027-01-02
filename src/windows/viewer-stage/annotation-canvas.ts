@@ -58,7 +58,6 @@ export class AnnotationCanvasController {
     this.resize();
     window.addEventListener('resize', () => this.resize());
     this.bindPointerEvents();
-    this.bindHoldToDrawKeys();
   }
 
   private resize(): void {
@@ -126,33 +125,99 @@ export class AnnotationCanvasController {
   }
 
   private syncPointerEvents(): void {
-    const active = this.isDrawingEnabled();
-    this.canvas.style.pointerEvents = active ? 'auto' : 'none';
-    this.canvas.style.cursor = active ? 'crosshair' : 'default';
+    // OS-level WH_MOUSE_LL (`smartcast://draw-pointer`) owns stroke capture when armed so
+    // `viewer-stage` never leaks clicks through transparent WebView2 pixels. Keep pointerEvents
+    // none on the canvas so draggable camera bubbles and callout cards stay responsive.
+    this.canvas.style.pointerEvents = 'none';
+    this.canvas.style.cursor = 'default';
   }
 
-  private bindHoldToDrawKeys(): void {
-    const checkModifiers = (e: KeyboardEvent) => {
-      const nextHold = e.altKey && e.shiftKey;
-      if (nextHold !== this.holdToDrawActive) {
-        this.holdToDrawActive = nextHold;
-        this.syncPointerEvents();
-        if (!this.drawMode) {
-          void api.setDrawMode(nextHold);
-        }
+  /**
+   * Handles OS-level pointer events streamed from Rust's `WH_MOUSE_LL` draw hook
+   * (`smartcast://draw-pointer`), guaranteeing 0% leaked clicks or text selection in apps below.
+   */
+  handleExternalPointer(phase: 'down' | 'move' | 'up', x: number, y: number): void {
+    const now = performance.now();
+    if (phase === 'down') {
+      this.drawing = true;
+      this.activePointerId = -1;
+      const pt: StrokePoint = { x, y, timeMs: now };
+      this.rawPoints = [pt];
+      this.springFilter = new SpringTrailFilter(this.settings.trailFeel);
+      this.springFilter.reset(pt.x, pt.y, now);
+      this.trailPoints = [pt];
+      this.requestRender();
+      return;
+    }
+
+    if (phase === 'move') {
+      if (!this.drawing || this.activePointerId !== -1) return;
+      const rawPt: StrokePoint = { x, y, timeMs: now };
+      this.rawPoints.push(rawPt);
+      const smoothed = this.springFilter.advance(rawPt.x, rawPt.y, now);
+      this.trailPoints.push(smoothed);
+      this.requestRender();
+      return;
+    }
+
+    if (phase === 'up') {
+      if (!this.drawing || this.activePointerId !== -1) return;
+      this.commitActiveStroke();
+    }
+  }
+
+  private commitActiveStroke(): void {
+    this.drawing = false;
+    this.activePointerId = null;
+
+    const points = this.rawPoints.length > 0 ? this.rawPoints : this.trailPoints;
+    if (points.length > 0) {
+      const effectiveTool =
+        this.activeTool === 'smart_auto' && !this.settings.smartAutoGestureEnabled
+          ? 'straight_arrow'
+          : this.activeTool;
+
+      const shape =
+        effectiveTool === 'smart_auto'
+          ? classifySmartGesture(
+              points,
+              this.widthCss,
+              this.heightCss,
+              1,
+              this.settings.autoAttachArrowToSmartCircle,
+            )
+          : buildExplicitShape(
+              effectiveTool,
+              points,
+              this.widthCss,
+              this.heightCss,
+              1,
+              this.stepCounter,
+              this.settings.autoAttachArrowToSmartCircle,
+            );
+
+      if (shape.kind === 'step_badge') {
+        this.stepCounter += 1;
       }
-    };
-    window.addEventListener('keydown', checkModifiers);
-    window.addEventListener('keyup', checkModifiers);
-    window.addEventListener('blur', () => {
-      if (this.holdToDrawActive) {
-        this.holdToDrawActive = false;
-        this.syncPointerEvents();
-        if (!this.drawMode) {
-          void api.setDrawMode(false);
-        }
+
+      this.annotations.push({
+        id: this.nextId++,
+        shape,
+        colorArgb: this.strokeColorArgb,
+        strokeWidthPx: this.strokeWidthDp,
+        alpha: 1,
+        pinned: this.pinMode,
+        createdAtMs: performance.now(),
+      });
+
+      if (this.settings.gestureSnapSfxEnabled && this.settings.popSfxStyle !== 'off') {
+        void api.playSfx(this.settings.popSfxStyle);
       }
-    });
+    }
+
+    this.rawPoints = [];
+    this.trailPoints = [];
+    this.requestRender();
   }
 
   private bindPointerEvents(): void {
@@ -183,57 +248,7 @@ export class AnnotationCanvasController {
 
     const finishStroke = (e: PointerEvent) => {
       if (!this.drawing || e.pointerId !== this.activePointerId) return;
-      this.drawing = false;
-      this.activePointerId = null;
-
-      const points = this.rawPoints.length > 0 ? this.rawPoints : this.trailPoints;
-      if (points.length > 0) {
-        const effectiveTool =
-          this.activeTool === 'smart_auto' && !this.settings.smartAutoGestureEnabled
-            ? 'straight_arrow'
-            : this.activeTool;
-
-        const shape =
-          effectiveTool === 'smart_auto'
-            ? classifySmartGesture(
-                points,
-                this.widthCss,
-                this.heightCss,
-                1,
-                this.settings.autoAttachArrowToSmartCircle,
-              )
-            : buildExplicitShape(
-                effectiveTool,
-                points,
-                this.widthCss,
-                this.heightCss,
-                1,
-                this.stepCounter,
-                this.settings.autoAttachArrowToSmartCircle,
-              );
-
-        if (shape.kind === 'step_badge') {
-          this.stepCounter += 1;
-        }
-
-        this.annotations.push({
-          id: this.nextId++,
-          shape,
-          colorArgb: this.strokeColorArgb,
-          strokeWidthPx: this.strokeWidthDp,
-          alpha: 1,
-          pinned: this.pinMode,
-          createdAtMs: performance.now(),
-        });
-
-        if (this.settings.gestureSnapSfxEnabled && this.settings.popSfxStyle !== 'off') {
-          void api.playSfx(this.settings.popSfxStyle);
-        }
-      }
-
-      this.rawPoints = [];
-      this.trailPoints = [];
-      this.requestRender();
+      this.commitActiveStroke();
     };
 
     this.canvas.addEventListener('pointerup', finishStroke);

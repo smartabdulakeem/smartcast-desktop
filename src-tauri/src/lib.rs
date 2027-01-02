@@ -8,9 +8,12 @@ pub mod win32;
 use crate::audio::mixer::PcmAudioMixer;
 use crate::audio::sfx::synthesize_sfx;
 use crate::audio::wasapi::{list_capture_microphones, play_sfx_local, AudioDeviceInfo};
+use crate::capture::split_cam::{
+    SplitCamFeedInfo, SplitCameraFeedManager, SplitCameraFrame, EVENT_SPLIT_CAM_FEED,
+};
 use crate::capture::{
-    resolve_recordings_dir, should_inject_direct_sfx, RecordingController, RecordingStatusPayload,
-    StartRecordingRequest,
+    resolve_recordings_dir, should_inject_direct_sfx, ReactLiveLayout, RecordingController,
+    RecordingStatusPayload, StartRecordingRequest,
 };
 use crate::phone_cam::usb_bridge::{find_adb_binary, list_adb_devices};
 use crate::phone_cam::{PhoneCamManager, PhoneSessionInfo, UsbAndroidDevicesResult};
@@ -23,8 +26,9 @@ use crate::security::license::{
     ProEntitlements, TrialAnchor,
 };
 use crate::storage::decks::{CalloutDeck, DeckStore};
-use crate::storage::settings::{AppSettings, SettingsStore, SfxStyle};
+use crate::storage::settings::{AppSettings, SettingsStore, SfxStyle, StudioMode};
 use crate::win32::affinity::AffinityStatus;
+use crate::win32::draw_hook::DrawHookState;
 use crate::win32::hit_test::{apply_overlay_styles, HitTestRouter, ScreenRect};
 use crate::win32::hotkeys::{default_hotkey_bindings, HotkeyBinding};
 use crate::win32::monitors::{
@@ -34,7 +38,7 @@ use crate::win32::{OverlayArmResult, OverlayManager};
 use chrono::Utc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 pub struct AppState {
     pub app_data_dir: std::path::PathBuf,
@@ -43,13 +47,18 @@ pub struct AppState {
     pub overlay_manager: Mutex<OverlayManager>,
     pub recording_controller: Mutex<RecordingController>,
     pub phone_cam_manager: PhoneCamManager,
+    pub split_cam_manager: SplitCameraFeedManager,
+    pub split_cam_frame: Arc<Mutex<Option<SplitCameraFrame>>>,
+    pub react_live_layout: Arc<Mutex<ReactLiveLayout>>,
     pub recording_active: Arc<AtomicBool>,
     pub recording_paused: Arc<AtomicBool>,
     pub recording_loopback_active: Arc<AtomicBool>,
     pub recording_mixer: Arc<PcmAudioMixer>,
     pub hit_test_router: Arc<Mutex<HitTestRouter>>,
+    pub draw_hook_state: Arc<DrawHookState>,
     pub overlay_armed: Arc<AtomicBool>,
     pub hud_hwnd: Arc<AtomicIsize>,
+    pub stage_hwnd: Arc<AtomicIsize>,
     pub hit_test_resync: Arc<AtomicBool>,
     pub affinity_status: Arc<Mutex<AffinityStatus>>,
 }
@@ -57,31 +66,51 @@ pub struct AppState {
 impl AppState {
     pub fn from_default_dirs() -> Self {
         let root = storage::default_app_data_dir();
+        let settings_store = SettingsStore::new(root.clone());
+        let initial_settings = settings_store.load();
         let overlay = OverlayManager::new();
+        overlay.set_draw_trigger_config(
+            initial_settings.draw_trigger_mode,
+            initial_settings.hold_to_draw_key,
+        );
         let recorder = RecordingController::new();
+        let split_cam_manager = SplitCameraFeedManager::new();
+        let split_cam_frame = split_cam_manager.latest_frame_handle();
+        let react_live_layout = Arc::new(Mutex::new(ReactLiveLayout {
+            split_fraction: initial_settings.react_split_fraction,
+            swap_panes: initial_settings.react_swap_panes,
+            content_fit: initial_settings.react_content_fit,
+        }));
         let recording_active = recorder.active_flag();
         let recording_paused = recorder.paused_flag();
         let recording_loopback_active = recorder.loopback_active_flag();
         let recording_mixer = recorder.mixer_handle();
         let hit_test_router = overlay.router_handle();
+        let draw_hook_state = overlay.draw_hook_state_handle();
         let overlay_armed = overlay.armed_flag();
         let hud_hwnd = overlay.hud_hwnd_handle();
+        let stage_hwnd = overlay.stage_hwnd_handle();
         let hit_test_resync = overlay.hit_test_resync_handle();
         let affinity_status = overlay.affinity_status_handle();
         Self {
             app_data_dir: root.clone(),
-            settings_store: Mutex::new(SettingsStore::new(root.clone())),
+            settings_store: Mutex::new(settings_store),
             deck_store: Mutex::new(DeckStore::new(root.join("decks"))),
             overlay_manager: Mutex::new(overlay),
             recording_controller: Mutex::new(recorder),
             phone_cam_manager: PhoneCamManager::new(),
+            split_cam_manager,
+            split_cam_frame,
+            react_live_layout,
             recording_active,
             recording_paused,
             recording_loopback_active,
             recording_mixer,
             hit_test_router,
+            draw_hook_state,
             overlay_armed,
             hud_hwnd,
+            stage_hwnd,
             hit_test_resync,
             affinity_status,
         }
@@ -267,22 +296,44 @@ fn save_settings_preserving_security(
 
 #[tauri::command]
 fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let store = state
-        .settings_store
-        .lock()
-        .map_err(|_| "Settings store lock poisoned".to_string())?;
-    save_settings_preserving_security(&store, settings)
+    let saved = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        save_settings_preserving_security(&store, settings)?
+    };
+    state
+        .draw_hook_state
+        .set_config(saved.draw_trigger_mode, saved.hold_to_draw_key);
+    if let Ok(mut live) = state.react_live_layout.lock() {
+        live.split_fraction = saved.react_split_fraction;
+        live.swap_panes = saved.react_swap_panes;
+        live.content_fit = saved.react_content_fit;
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
 fn reset_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let store = state
-        .settings_store
-        .lock()
-        .map_err(|_| "Settings store lock poisoned".to_string())?;
-    let current = store.load();
-    let reset = current.reset_configurable_preserving_license();
-    store.save(&reset)?;
+    let reset = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        let current = store.load();
+        let reset = current.reset_configurable_preserving_license();
+        store.save(&reset)?;
+        reset
+    };
+    state
+        .draw_hook_state
+        .set_config(reset.draw_trigger_mode, reset.hold_to_draw_key);
+    if let Ok(mut live) = state.react_live_layout.lock() {
+        live.split_fraction = reset.react_split_fraction;
+        live.swap_panes = reset.react_swap_panes;
+        live.content_fit = reset.react_content_fit;
+    }
     Ok(reset)
 }
 
@@ -482,15 +533,26 @@ async fn arm_overlay(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<OverlayArmResult, String> {
+    let (trigger_mode, hold_key) = {
+        let store = state
+            .settings_store
+            .lock()
+            .map_err(|_| "Settings store lock poisoned".to_string())?;
+        let s = store.load();
+        (s.draw_trigger_mode, s.hold_to_draw_key)
+    };
     let mut overlay = state
         .overlay_manager
         .lock()
         .map_err(|_| "Overlay manager lock poisoned".to_string())?;
+    overlay.set_draw_trigger_config(trigger_mode, hold_key);
     overlay.arm(&app, monitor_id)
 }
 
 #[tauri::command]
 async fn disarm_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.split_cam_manager.stop();
+    let _ = app.emit(EVENT_SPLIT_CAM_FEED, Option::<SplitCamFeedInfo>::None);
     let mut overlay = state
         .overlay_manager
         .lock()
@@ -531,6 +593,7 @@ fn update_stage_interactive_rects(
 
 #[tauri::command]
 fn set_draw_mode(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.draw_hook_state.set_draw_mode(enabled);
     let mut router = state
         .hit_test_router
         .lock()
@@ -545,6 +608,7 @@ fn set_live_writer_focus(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.draw_hook_state.set_live_writer_focused(focused);
     {
         let mut router = state
             .hit_test_router
@@ -599,18 +663,44 @@ async fn start_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RecordingStatusPayload, String> {
-    let settings = {
+    let (settings, entitlements) = {
         let store = state
             .settings_store
             .lock()
             .map_err(|_| "Settings store lock poisoned".to_string())?;
-        store.load()
+        let ent =
+            resolve_and_sync_entitlements(&store, current_epoch_ms(), TrialAnchor::read_or_init)?;
+        (store.load(), ent)
     };
+    let effective_studio_mode = request.studio_mode.unwrap_or(settings.studio_mode);
+    if effective_studio_mode == StudioMode::ReactPodcast && !entitlements.can_use_reaction_camera {
+        return Err(
+            "React / Podcast Studio Mode requires SmartCast Pro (or an active 3-Day Free Trial)."
+                .to_string(),
+        );
+    }
+
+    let effective_react_layout = request.react_layout.unwrap_or(settings.react_layout);
+    if effective_studio_mode == StudioMode::ReactPodcast
+        && effective_react_layout != crate::storage::settings::ReactLayout::OverlayPip
+    {
+        let feed_info = state.split_cam_manager.ensure_started()?;
+        let _ = app.emit(EVENT_SPLIT_CAM_FEED, Some(feed_info));
+    }
+
+    let stage_hwnd = state.stage_hwnd.load(Ordering::Acquire);
     let mut controller = state
         .recording_controller
         .lock()
         .map_err(|_| "Recording controller lock poisoned".to_string())?;
-    controller.start(&app, request, settings)
+    controller.start(
+        &app,
+        request,
+        settings,
+        stage_hwnd,
+        Arc::clone(&state.split_cam_frame),
+        Arc::clone(&state.react_live_layout),
+    )
 }
 
 #[tauri::command]
@@ -783,6 +873,28 @@ fn send_webrtc_signal(
 }
 
 #[tauri::command]
+fn start_split_cam_feed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SplitCamFeedInfo, String> {
+    let info = state.split_cam_manager.ensure_started()?;
+    let _ = app.emit(EVENT_SPLIT_CAM_FEED, Some(info.clone()));
+    Ok(info)
+}
+
+#[tauri::command]
+fn stop_split_cam_feed(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.split_cam_manager.stop();
+    let _ = app.emit(EVENT_SPLIT_CAM_FEED, Option::<SplitCamFeedInfo>::None);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_split_cam_feed(state: State<'_, AppState>) -> Option<SplitCamFeedInfo> {
+    state.split_cam_manager.current_info()
+}
+
+#[tauri::command]
 fn open_dashboard(app: AppHandle) -> Result<(), String> {
     win32::ensure_main_window(&app)
 }
@@ -894,6 +1006,9 @@ pub fn run() {
             stop_phone_usb_bridge,
             get_phone_bridge_status,
             send_webrtc_signal,
+            start_split_cam_feed,
+            stop_split_cam_feed,
+            get_split_cam_feed,
             open_dashboard,
             open_external_url,
         ])
@@ -920,11 +1035,13 @@ pub fn run() {
                 }
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.phone_cam_manager.stop();
+                    state.split_cam_manager.stop();
                 }
             }
             RunEvent::Exit => {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.phone_cam_manager.stop();
+                    state.split_cam_manager.stop();
                 }
             }
             _ => {}

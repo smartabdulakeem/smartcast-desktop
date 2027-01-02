@@ -68,6 +68,7 @@ export class EdgePillController {
     btn.className = 'hud-pill-btn';
     btn.textContent = label;
     btn.title = title;
+    btn.setAttribute('aria-label', title);
     btn.addEventListener('click', onClick);
     return btn;
   }
@@ -125,8 +126,11 @@ export class EdgePillController {
     quickPanelOpen: boolean;
   }): void {
     this.drawBtn.classList.toggle('active', state.drawMode);
+    this.drawBtn.setAttribute('aria-pressed', String(state.drawMode));
     this.writerBtn.classList.toggle('active', state.writerOpen);
+    this.writerBtn.setAttribute('aria-pressed', String(state.writerOpen));
     this.camBtn.classList.toggle('is-cam-on', state.cameraVisible);
+    this.camBtn.setAttribute('aria-pressed', String(state.cameraVisible));
 
     const isRec = state.recordingState === 'recording';
     const isPaused = state.recordingState === 'paused';

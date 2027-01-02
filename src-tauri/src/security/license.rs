@@ -387,7 +387,17 @@ pub fn parse_firestore_license_document(
     }
 
     let app_id = read_firestore_string(fields, "app_id").to_lowercase();
-    let is_master_pass = normalized_requested.starts_with("SS-") || app_id == "smartstudio";
+    let scope = read_firestore_string(fields, "scope").to_lowercase();
+    let is_master_flag = fields
+        .get("is_master")
+        .and_then(|v| v.as_object())
+        .and_then(|obj| obj.get("booleanValue"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Strict Smart System app-scope validation: cross-app access requires explicit server-issued
+    // `app_id == "smartstudio" | "all"`, `scope == "all"`, or `is_master == true` (never a raw key prefix alone).
+    let is_master_pass =
+        app_id == "smartstudio" || app_id == "all" || scope == "all" || is_master_flag;
     if app_id != "smartcast" && !is_master_pass {
         return CloudLicenseResult::Invalid {
             reason: format!("This license key belongs to another SmartStudio app ({app_id})."),
@@ -585,22 +595,26 @@ pub fn resolve_entitlements(
         return build_entitlements(true, AccessTier::PaidPro, 0, false);
     }
 
+    // Resolve earliest dual-anchored launch timestamp for both trial and clock-rollback guards
+    let effective_anchor = resolve_first_launch_epoch_ms(
+        settings.first_launch_epoch_ms,
+        (anchor_epoch_ms > 0).then_some(anchor_epoch_ms),
+        0,
+    );
+    let clock_rolled_back = effective_anchor > 0
+        && now_epoch_ms < effective_anchor.saturating_sub(CLOCK_ROLLBACK_GRACE_MS);
+
     // 2. Cached Smart System Cloud key (`SC-...` or `SS-...` master pass)
     let cloud_key = settings.cached_cloud_license_key.trim();
     if !cloud_key.is_empty() && looks_like_smart_system_key(cloud_key) {
         let exp = settings.cached_cloud_expires_at_epoch_ms;
-        let not_expired = (exp == 0) || (now_epoch_ms < exp);
+        let not_expired = (exp == 0) || (!clock_rolled_back && now_epoch_ms < exp);
         if not_expired {
             return build_entitlements(true, AccessTier::PaidPro, 0, true);
         }
     }
 
     // 3. 3-Day (72-hour) Free Trial from earliest dual-anchored launch timestamp
-    let effective_anchor = resolve_first_launch_epoch_ms(
-        settings.first_launch_epoch_ms,
-        (anchor_epoch_ms > 0).then_some(anchor_epoch_ms),
-        0,
-    );
     let trial_remaining = compute_trial_remaining_ms(effective_anchor, now_epoch_ms);
     if trial_remaining > 0 {
         return build_entitlements(true, AccessTier::FreeTrial, trial_remaining, false);
@@ -779,7 +793,7 @@ mod tests {
             other => panic!("expected Invalid expired, got {other:?}"),
         }
 
-        // 5. Wrong app (`siteest`)
+        // 5. Wrong app (`siteest`) — even with an `SS-` prefix, without explicit master scope/flag it MUST be rejected
         let wrong_app_doc = firestore_doc(
             "SC-PRO-3650D-ABCDEF",
             "active",
@@ -793,6 +807,21 @@ mod tests {
                 assert!(reason.contains("siteest"), "reason: {reason}");
             }
             other => panic!("expected Invalid wrong app, got {other:?}"),
+        }
+
+        let rogue_ss_doc = firestore_doc(
+            "SS-PRO-3650D-ABCDEF",
+            "active",
+            "smartvoice",
+            "Lifetime",
+            "pro",
+            "Test",
+        );
+        match parse_firestore_license_document(&rogue_ss_doc, "SS-PRO-3650D-ABCDEF", now_ms) {
+            CloudLicenseResult::Invalid { reason } => {
+                assert!(reason.contains("smartvoice"), "reason: {reason}");
+            }
+            other => panic!("expected Invalid rogue SS key for another app, got {other:?}"),
         }
 
         // 6. Mismatched key inside document

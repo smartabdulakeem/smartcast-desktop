@@ -1,6 +1,7 @@
-//! Native `Windows.Graphics.Capture` monitor capture session using
-//! `IGraphicsCaptureItemInterop::CreateForMonitor` + `Direct3D11CaptureFramePool::CreateFreeThreaded`
-//! + D3D11 staging texture copy to tightly packed CPU BGRA frames.
+//! Native `Windows.Graphics.Capture` monitor & single-window capture session using
+//! `IGraphicsCaptureItemInterop::{CreateForMonitor, CreateForWindow}` +
+//! `Direct3D11CaptureFramePool::CreateFreeThreaded` + D3D11 staging texture copy to tightly
+//! packed CPU BGRA frames.
 
 #[cfg(target_os = "windows")]
 mod win_wgc {
@@ -12,6 +13,7 @@ mod win_wgc {
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
     };
@@ -39,6 +41,11 @@ mod win_wgc {
         staging_size: (u32, u32),
     }
 
+    enum CaptureTargetKind {
+        Monitor(isize),
+        Window(isize, bool),
+    }
+
     pub struct WgcMonitorCapture {
         // All COM/WinRT handles live inside `inner` so `Drop::drop` can close and release
         // every single D3D11/WinRT interface strictly BEFORE calling `RoUninitialize()`.
@@ -51,10 +58,22 @@ mod win_wgc {
             if hmonitor == 0 {
                 return Err("Invalid null HMONITOR for WGC capture".to_string());
             }
+            Self::start_target(CaptureTargetKind::Monitor(hmonitor))
+        }
 
+        /// Starts a true App-Locked single-window capture using `CreateForWindow(HWND)`.
+        /// Captures ONLY that window's DWM surface — Alt+Tabbing to other windows never leaks.
+        pub fn start_for_window(hwnd: isize, include_cursor: bool) -> Result<Self, String> {
+            if hwnd == 0 {
+                return Err("Invalid null HWND for WGC window capture".to_string());
+            }
+            Self::start_target(CaptureTargetKind::Window(hwnd, include_cursor))
+        }
+
+        fn start_target(target: CaptureTargetKind) -> Result<Self, String> {
             let ro_initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
 
-            match Self::init_inner(hmonitor) {
+            match Self::init_inner(target) {
                 Ok(inner) => Ok(Self {
                     inner: Some(inner),
                     ro_initialized,
@@ -68,7 +87,7 @@ mod win_wgc {
             }
         }
 
-        fn init_inner(hmonitor: isize) -> Result<WgcInner, String> {
+        fn init_inner(target: CaptureTargetKind) -> Result<WgcInner, String> {
             let (d3d_device, d3d_context) = create_d3d11_device()?;
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
@@ -82,17 +101,28 @@ mod win_wgc {
 
             let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
-            let item: GraphicsCaptureItem = unsafe {
-                interop.CreateForMonitor(HMONITOR(hmonitor as *mut c_void))
-            }
-            .map_err(|e| format!("CreateForMonitor failed for HMONITOR {hmonitor}: {e}"))?;
+
+            let (item, include_cursor): (GraphicsCaptureItem, bool) = match target {
+                CaptureTargetKind::Monitor(hmonitor) => {
+                    let it = unsafe {
+                        interop.CreateForMonitor(HMONITOR(hmonitor as *mut c_void))
+                    }
+                    .map_err(|e| format!("CreateForMonitor failed for HMONITOR {hmonitor}: {e}"))?;
+                    (it, true)
+                }
+                CaptureTargetKind::Window(hwnd, cursor) => {
+                    let it = unsafe { interop.CreateForWindow(HWND(hwnd as *mut c_void)) }
+                        .map_err(|e| format!("CreateForWindow failed for HWND {hwnd}: {e}"))?;
+                    (it, cursor)
+                }
+            };
 
             let size = item
                 .Size()
                 .map_err(|e| format!("GraphicsCaptureItem::Size failed: {e}"))?;
             if size.Width <= 0 || size.Height <= 0 {
                 return Err(format!(
-                    "Monitor WGC item reported invalid size {}x{}",
+                    "WGC capture item reported invalid size {}x{}",
                     size.Width, size.Height
                 ));
             }
@@ -109,9 +139,9 @@ mod win_wgc {
                 .CreateCaptureSession(&item)
                 .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
 
-            // Best-effort border suppression (Win11 / Win10 21H2+) & cursor inclusion
+            // Best-effort border suppression (Win11 / Win10 21H2+) & cursor toggle
             let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetIsCursorCaptureEnabled(include_cursor);
 
             session
                 .StartCapture()
@@ -300,6 +330,9 @@ pub struct WgcMonitorCapture;
 #[cfg(not(target_os = "windows"))]
 impl WgcMonitorCapture {
     pub fn start_for_monitor(_hmonitor: isize) -> Result<Self, String> {
+        Err("Windows.Graphics.Capture is only supported on Windows".to_string())
+    }
+    pub fn start_for_window(_hwnd: isize, _include_cursor: bool) -> Result<Self, String> {
         Err("Windows.Graphics.Capture is only supported on Windows".to_string())
     }
     pub fn size(&self) -> (u32, u32) {

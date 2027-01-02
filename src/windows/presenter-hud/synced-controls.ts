@@ -107,6 +107,36 @@ export function computeSyncedCameraHandleRect(
   };
 }
 
+/**
+ * Computes the invisible-to-capture camera waiting badge rect centered over the camera slot
+ * so waiting feedback never leaks into the recorded video.
+ */
+export function computeCameraWaitingBadgeRect(
+  cameraRect: RectBox,
+  screenW: number,
+  screenH: number,
+  badgeWidth = 228,
+  badgeHeight = 42,
+): RectBox {
+  const safeW = Number.isFinite(screenW) && screenW > 0 ? screenW : 1280;
+  const safeH = Number.isFinite(screenH) && screenH > 0 ? screenH : 720;
+  const w = Math.max(80, Math.round(badgeWidth));
+  const h = Math.max(28, Math.round(badgeHeight));
+  const cx = Math.round(cameraRect.x + (cameraRect.width - w) / 2);
+  const cy = Math.round(cameraRect.y + (cameraRect.height - h) / 2);
+  return {
+    x: Math.round(clampNum(cx, WORD_BAR_MARGIN, Math.max(WORD_BAR_MARGIN, safeW - w - WORD_BAR_MARGIN))),
+    y: Math.round(clampNum(cy, WORD_BAR_MARGIN, Math.max(WORD_BAR_MARGIN, safeH - h - WORD_BAR_MARGIN))),
+    width: w,
+    height: h,
+  };
+}
+
+/** Strips raw `**` emphasis markers for clean deck preview labels while keeping raw card text intact. */
+export function stripFocusMarkersForPreview(text: string): string {
+  return text.replace(/\*\*/g, '');
+}
+
 // ---------------------------------------------------------------------------
 // DOM Controller for Invisible Presenter-HUD Synced Controls
 // ---------------------------------------------------------------------------
@@ -121,6 +151,7 @@ export interface SyncedControlsCallbacks {
   onCameraScale: (scale: number) => void;
   onCameraToggleHalfScreen: () => void;
   onCameraSplitFraction: (fraction: number) => void;
+  onCameraDismiss?: () => void;
   onHitRectsChanged: () => void;
 }
 
@@ -140,6 +171,8 @@ export class SyncedControlsController {
   private readonly pinBtn: HTMLButtonElement;
   private readonly resizeEl: HTMLButtonElement;
   private readonly splitEl: HTMLButtonElement;
+  private readonly camWaitingEl: HTMLDivElement;
+  private readonly camWaitingTextEl: HTMLSpanElement;
 
   private calloutState: CalloutRectSync = {
     visible: false,
@@ -339,6 +372,28 @@ export class SyncedControlsController {
     this.splitEl.addEventListener('pointercancel', () => {
       draggingSplit = false;
     });
+
+    // 4. Invisible-to-capture Camera Waiting Badge (zero blank camera circle in recorded video!)
+    this.camWaitingEl = document.createElement('div');
+    this.camWaitingEl.className = 'hud-cam-waiting-badge';
+    this.camWaitingEl.style.display = 'none';
+
+    this.camWaitingTextEl = document.createElement('span');
+    this.camWaitingTextEl.textContent = 'Waiting for camera…';
+
+    const camCloseBtn = document.createElement('button');
+    camCloseBtn.type = 'button';
+    camCloseBtn.className = 'hud-mini-btn is-close';
+    camCloseBtn.style.height = '22px';
+    camCloseBtn.style.minWidth = '22px';
+    camCloseBtn.title = 'Turn off camera';
+    camCloseBtn.textContent = '✕';
+    camCloseBtn.addEventListener('click', () => {
+      this.callbacks.onCameraDismiss?.();
+    });
+
+    this.camWaitingEl.append(this.camWaitingTextEl, camCloseBtn);
+    container.appendChild(this.camWaitingEl);
   }
 
   updateCallout(sync: CalloutRectSync): void {
@@ -370,7 +425,24 @@ export class SyncedControlsController {
 
   updateCamera(sync: CameraRectSync): void {
     this.cameraState = sync;
-    if (!sync.visible || !sync.rect) {
+    const isWaiting = Boolean(sync.waitingLabel && sync.hasLiveFrame === false && sync.rect);
+    if (isWaiting && sync.rect) {
+      this.camWaitingTextEl.textContent = `⏳ ${sync.waitingLabel}`;
+      this.camWaitingEl.style.display = 'inline-flex';
+      const pos = computeCameraWaitingBadgeRect(
+        sync.rect,
+        window.innerWidth || 1920,
+        window.innerHeight || 1080,
+        this.camWaitingEl.offsetWidth || 236,
+        this.camWaitingEl.offsetHeight || 40,
+      );
+      this.camWaitingEl.style.left = `${pos.x}px`;
+      this.camWaitingEl.style.top = `${pos.y}px`;
+    } else {
+      this.camWaitingEl.style.display = 'none';
+    }
+
+    if (!sync.visible || !sync.rect || sync.hasLiveFrame === false) {
       this.resizeEl.style.display = 'none';
       this.splitEl.style.display = 'none';
       this.callbacks.onHitRectsChanged();
@@ -409,7 +481,7 @@ export class SyncedControlsController {
 
   getHitRects(): RectBox[] {
     const rects: RectBox[] = [];
-    for (const el of [this.wordBarEl, this.resizeEl, this.splitEl]) {
+    for (const el of [this.wordBarEl, this.resizeEl, this.splitEl, this.camWaitingEl]) {
       if (el.style.display !== 'none') {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {

@@ -142,10 +142,14 @@ export function renderPhoneCamTab(
                     </span>
                   </div>
 
-                  <div class="sc-muted">
-                    Works on <strong>your Phone's Hotspot OR the same Wi-Fi router</strong> (100% private local network, zero cloud upload).<br/>
-                    <strong>Best on Android:</strong> Open <strong>SmartCast Android → Use as PC Camera → Scan QR</strong> (zero browser popups or overlay blocks).<br/>
-                    <strong>iPhone / Browser:</strong> Scan with your phone's camera app.
+                  <div style="display:flex;flex-direction:column;gap:8px;">
+                    <div style="padding:9px 11px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.34);font-size:12px;color:#d1fae5;line-height:1.45;">
+                      <strong>★ Recommended (Android — Zero Browser Warnings):</strong><br/>
+                      Open <strong>SmartCast Android → Use as PC Camera → Scan QR</strong>. Connects natively over Wi-Fi or your Phone's Hotspot with <strong>no certificate warning</strong> and <strong>no Android overlay-bubble block</strong>.
+                    </div>
+                    <div style="padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.28);font-size:12px;color:#fde68a;line-height:1.45;">
+                      <strong>iPhone / Browser Fallback:</strong> Scan with your phone camera app, tap <strong>Advanced → Proceed</strong> once on the local HTTPS prompt. On Android Chrome, close any floating bubbles/overlays if Chrome blocks camera permission.
+                    </div>
                   </div>
 
                   <div style="display:flex;flex-wrap:wrap;gap:8px;">

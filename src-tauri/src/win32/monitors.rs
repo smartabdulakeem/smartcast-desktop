@@ -175,6 +175,42 @@ pub fn get_window_live_rect(hwnd: isize) -> Option<PhysicalRect> {
     }
 }
 
+/// Returns `true` if the target HWND is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+        unsafe { IsIconic(HWND(hwnd as *mut c_void)).as_bool() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if the target HWND still refers to an existing Windows window (`IsWindow`).
+pub fn is_window_valid(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use core::ffi::c_void;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        unsafe { IsWindow(Some(HWND(hwnd as *mut c_void))).as_bool() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Enumerates visible, non-cloaked, non-minimized, non-toolwindow top-level windows suitable
 /// for window capture, skipping windows belonging to `exclude_pid` (SmartCast itself).
 pub fn enumerate_capturable_windows(exclude_pid: u32) -> Vec<WindowTargetInfo> {

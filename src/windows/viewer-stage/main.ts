@@ -9,10 +9,13 @@ import {
   type AnnotationCmdSync,
   type CalloutCmdSync,
   type CameraCmdSync,
+  type DrawPointerPayload,
   type DrawStateSync,
   type MicRmsPayload,
   type PhoneCamStatusPayload,
+  type RecordingStatusPayload,
   type ScreenRect,
+  type SplitCamFeedInfo,
 } from '../../shared/ipc';
 import { AnnotationCanvasController } from './annotation-canvas';
 import { CalloutStageController } from './callout-stage';
@@ -194,10 +197,37 @@ async function bootstrapViewerStage(): Promise<void> {
     void cameraStage.handleWebrtcSignal(signal);
   });
 
+  // Incoming OS-level WH_MOUSE_LL drawing pointer events (zero leaked text selection)
+  await listenEvent<DrawPointerPayload>(RUST_EVENTS.DRAW_POINTER, (ev) => {
+    annotationCanvas.handleExternalPointer(ev.phase, ev.x, ev.y);
+  });
+
   // Incoming SmartCast Android native stream status updates
   await listenEvent<PhoneCamStatusPayload>(RUST_EVENTS.PHONE_CAM_STATUS, (status) => {
     cameraStage.handlePhoneCamStatus(status);
   });
+
+  // Track recording state so unconnected camera never renders a blank circle in video
+  await listenEvent<RecordingStatusPayload>(RUST_EVENTS.RECORDING_STATUS, (status) => {
+    cameraStage.handleRecordingStatus(status);
+  });
+
+  // Incoming loopback split-camera feed endpoint for React / Podcast split-screen mode
+  await listenEvent<SplitCamFeedInfo | null>(RUST_EVENTS.SPLIT_CAM_FEED, (feed) => {
+    cameraStage.setSplitFeedTarget(feed?.ingestWsUrl ?? null);
+  });
+
+  // Seed initial recording state and any active split-cam feed on boot
+  const [initialRec, initialFeed] = await Promise.all([
+    api.getRecordingStatus().catch(() => null),
+    api.getSplitCamFeed().catch(() => null),
+  ]);
+  if (initialRec) {
+    cameraStage.handleRecordingStatus(initialRec);
+  }
+  if (initialFeed?.ingestWsUrl) {
+    cameraStage.setSplitFeedTarget(initialFeed.ingestWsUrl);
+  }
 }
 
 void bootstrapViewerStage();

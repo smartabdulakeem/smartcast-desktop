@@ -64,6 +64,16 @@ export type CaptureTargetMode = 'monitor' | 'window' | 'region';
 
 export type CameraSourceMode = 'system' | 'wifi_qr' | 'usb_bridge';
 
+export type DrawTriggerMode = 'hold_key_while_draw_on' | 'toggle_lock_or_hold_key';
+
+export type HoldToDrawKey = 'shift' | 'alt' | 'alt_shift' | 'off';
+
+export type StudioMode = 'tutorial' | 'react_podcast';
+
+export type ReactLayout = 'side_by_side' | 'stacked_vertical' | 'overlay_pip';
+
+export type ReactContentFit = 'fit' | 'fill';
+
 // ---------------------------------------------------------------------------
 // AppSettings (camelCase wire fields matching Rust storage::settings::AppSettings)
 // ---------------------------------------------------------------------------
@@ -135,6 +145,15 @@ export interface AppSettings {
   selectedCameraDeviceId: string;
   selectedMicDeviceId: string;
   recordingsDir: string;
+
+  // 7. SmartCast v1.1.0 Hold-to-Draw & React / Podcast Studio Mode
+  drawTriggerMode: DrawTriggerMode;
+  holdToDrawKey: HoldToDrawKey;
+  studioMode: StudioMode;
+  reactLayout: ReactLayout;
+  reactSplitFraction: number;
+  reactSwapPanes: boolean;
+  reactContentFit: ReactContentFit;
 }
 
 // ---------------------------------------------------------------------------

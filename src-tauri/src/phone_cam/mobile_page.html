@@ -518,11 +518,18 @@
           sendMeta();
           return true;
         } catch (err) {
-          setStatus('error', 'Camera denied');
+          setStatus('error', 'Camera blocked');
+          const errName = err && err.name ? err.name : 'NotAllowedError';
+          const isPermBlock =
+            errName === 'NotAllowedError' ||
+            errName === 'PermissionDeniedError' ||
+            errName === 'SecurityError';
           showNotice(
-            'Camera Permission Needed',
-            `SmartCast could not open the camera (${err && err.name ? err.name : 'permission denied'}). If Android says "Close any bubbles or overlays", hide floating bubbles on your phone and tap Allow Camera—or use SmartCast Android → Use as PC Camera for zero browser prompts.`,
-            'Allow Camera',
+            isPermBlock ? 'Camera Permission Blocked' : 'Could Not Start Camera',
+            isPermBlock
+              ? '1) Hide/close any floating bubbles, accessibility buttons, or screen overlays on your phone (Android blocks Chrome camera prompts while any overlay is visible), then tap Try Again.  2) Or on Android, open SmartCast Android → Use as PC Camera → Scan QR for instant zero-warning streaming.'
+              : `Camera error (${errName}). Make sure no other app is using the camera and tap Try Again.`,
+            'Try Again',
             () => { hideNotice(); init(); }
           );
           return false;

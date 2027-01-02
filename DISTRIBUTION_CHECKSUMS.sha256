@@ -1,0 +1,4 @@
+﻿# SmartCast Desktop v1.1.0 SHA-256 Distribution Checksums
+# Verify on Windows PowerShell: Get-FileHash -Algorithm SHA256 SmartCast_1.1.0_x64-setup.exe
+d3143c6f53eb84e73d8f0515b441277349d008ca5e612285f9bf3db34300ceba  SmartCast_1.1.0_x64-setup.exe
+20f853ce2298fdc69de03379499810df4fcd046721d37c9bc2eefd3296765291  smartcast.exe

@@ -10,7 +10,9 @@ import type {
   CameraSizePreset,
   CardPosition,
   CardTheme,
+  DrawTriggerMode,
   EdgeSide,
+  HoldToDrawKey,
   OrientationMode,
   ProEntitlements,
   SfxStyle,
@@ -167,7 +169,26 @@ export function renderSettingsTab(
         <div class="sc-card">
           <div class="sc-card-title"><span>1. Arrows & Gestures</span></div>
           <div class="sc-field">
-            <label class="sc-label"><span>Fade Hold Duration</span><span>${settings.fadeHoldSeconds.toFixed(1)}s</span></label>
+            <label class="sc-label">Drawing Mouse Behavior (Zero Text-Selection Lockout)</label>
+            <select id="set-draw-trigger" class="sc-select">
+              <option value="hold_key_while_draw_on" ${settings.drawTriggerMode === 'hold_key_while_draw_on' ? 'selected' : ''}>Draw ON + Hold Key (Default — text stays clickable until key held)</option>
+              <option value="toggle_lock_or_hold_key" ${settings.drawTriggerMode === 'toggle_lock_or_hold_key' ? 'selected' : ''}>Draw ON Locks Screen + Hold Key Works Anytime</option>
+            </select>
+          </div>
+          <div class="sc-field">
+            <label class="sc-label">Hold-to-Draw Key (Customizable)</label>
+            <select id="set-hold-draw-key" class="sc-select">
+              <option value="shift" ${settings.holdToDrawKey === 'shift' ? 'selected' : ''}>Shift (Default — hold Shift + drag to draw)</option>
+              <option value="alt" ${settings.holdToDrawKey === 'alt' ? 'selected' : ''}>Alt (hold Alt + drag to draw)</option>
+              <option value="alt_shift" ${settings.holdToDrawKey === 'alt_shift' ? 'selected' : ''}>Alt + Shift (hold both + drag to draw)</option>
+              <option value="off" ${settings.holdToDrawKey === 'off' ? 'selected' : ''}>Off (use Draw toggle / Ctrl+Shift+D only)</option>
+            </select>
+            <div class="sc-muted" style="margin-top:2px;line-height:1.4;">
+              Swallows clicks at the Windows OS level while active so Chrome, Word, and PDFs never highlight text. Release the key to return immediately to normal mouse control. Typing capitals (Shift+A) still works normally.
+            </div>
+          </div>
+          <div class="sc-field">
+            <label class="sc-label"><span>Fade Hold Duration</span><span id="set-fade-hold-val">${settings.fadeHoldSeconds.toFixed(1)}s</span></label>
             <input type="range" id="set-fade-hold" min="0.5" max="12" step="0.5" value="${settings.fadeHoldSeconds}" />
           </div>
           <div class="sc-field">
@@ -184,7 +205,7 @@ export function renderSettingsTab(
               <input type="color" id="set-stroke-color" value="${argbToHex(settings.defaultStrokeColorArgb)}" style="width:100%;height:34px;border-radius:8px;border:1px solid var(--border-subtle);background:transparent;" />
             </div>
             <div class="sc-field" style="margin-bottom:0;">
-              <label class="sc-label">Stroke Width (${settings.defaultStrokeWidthDp}px)</label>
+              <label class="sc-label"><span>Stroke Width</span><span id="set-stroke-width-val">${settings.defaultStrokeWidthDp}px</span></label>
               <input type="range" id="set-stroke-width" min="2" max="16" step="1" value="${settings.defaultStrokeWidthDp}" />
             </div>
           </div>
@@ -250,7 +271,7 @@ export function renderSettingsTab(
             </div>
           </div>
           <div class="sc-field">
-            <label class="sc-label"><span>Callout Hold Time</span><span>${settings.calloutHoldSeconds.toFixed(1)}s</span></label>
+            <label class="sc-label"><span>Callout Hold Time</span><span id="set-callout-hold-val">${settings.calloutHoldSeconds.toFixed(1)}s</span></label>
             <input type="range" id="set-callout-hold" min="1.5" max="20" step="0.5" value="${settings.calloutHoldSeconds}" />
           </div>
           <label class="sc-toggle-row"><span>Loop Callout Animation ${!entitlements.canUseAdvancedTextAnimations ? '(Pro ★)' : ''}</span><input type="checkbox" id="set-callout-loop" ${settings.calloutLoopAnimation ? 'checked' : ''} ${!entitlements.canUseAdvancedTextAnimations ? 'disabled' : ''} /></label>
@@ -362,7 +383,7 @@ export function renderSettingsTab(
           </div>
 
           <div class="sc-field">
-            <label class="sc-label"><span>Edge Pill Opacity</span><span>${Math.round(settings.edgePillOpacity * 100)}%</span></label>
+            <label class="sc-label"><span>Edge Pill Opacity</span><span id="set-pill-opacity-val">${Math.round(settings.edgePillOpacity * 100)}%</span></label>
             <input type="range" id="set-pill-opacity" min="0.4" max="1" step="0.05" value="${settings.edgePillOpacity}" />
           </div>
 
@@ -463,6 +484,32 @@ export function renderSettingsTab(
   });
 
   // Wire Settings Group 1
+  container.querySelector<HTMLSelectElement>('#set-draw-trigger')?.addEventListener('change', (e) => {
+    void cb.onUpdateSettings({
+      drawTriggerMode: (e.target as HTMLSelectElement).value as DrawTriggerMode,
+    });
+  });
+  container.querySelector<HTMLSelectElement>('#set-hold-draw-key')?.addEventListener('change', (e) => {
+    void cb.onUpdateSettings({
+      holdToDrawKey: (e.target as HTMLSelectElement).value as HoldToDrawKey,
+    });
+  });
+  const bindRangeReadout = (
+    inputSel: string,
+    labelSel: string,
+    fmt: (v: number) => string,
+  ) => {
+    const inp = container.querySelector<HTMLInputElement>(inputSel);
+    const lbl = container.querySelector<HTMLElement>(labelSel);
+    inp?.addEventListener('input', () => {
+      if (lbl) lbl.textContent = fmt(Number(inp.value));
+    });
+  };
+  bindRangeReadout('#set-fade-hold', '#set-fade-hold-val', (v) => `${v.toFixed(1)}s`);
+  bindRangeReadout('#set-stroke-width', '#set-stroke-width-val', (v) => `${Math.round(v)}px`);
+  bindRangeReadout('#set-callout-hold', '#set-callout-hold-val', (v) => `${v.toFixed(1)}s`);
+  bindRangeReadout('#set-pill-opacity', '#set-pill-opacity-val', (v) => `${Math.round(v * 100)}%`);
+
   container.querySelector<HTMLInputElement>('#set-fade-hold')?.addEventListener('change', (e) => {
     void cb.onUpdateSettings({ fadeHoldSeconds: Number((e.target as HTMLInputElement).value) });
   });

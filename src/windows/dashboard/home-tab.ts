@@ -3,6 +3,11 @@ import type {
   AudioMode,
   BitratePreset,
   CaptureTargetMode,
+  HoldToDrawKey,
+  ProEntitlements,
+  ReactContentFit,
+  ReactLayout,
+  StudioMode,
   VideoResolution,
 } from '../../core/types';
 import {
@@ -22,6 +27,7 @@ import {
 
 export interface HomeTabState {
   settings: AppSettings;
+  entitlements: ProEntitlements;
   overlayArmed: boolean;
   affinityStatus: AffinityStatus;
   monitors: MonitorInfo[];
@@ -34,6 +40,8 @@ export interface HomeTabState {
 
 export interface HomeTabCallbacks {
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  onSelectStudioMode: (mode: StudioMode) => Promise<void>;
+  onSelectReactLayout: (layout: ReactLayout) => Promise<void>;
   onUpdateCaptureConfig: (next: CaptureConfigSync) => void;
   onRefreshDevices: () => Promise<void>;
   onArmToggle: () => Promise<void>;
@@ -41,7 +49,21 @@ export interface HomeTabCallbacks {
   onStartRecording: () => Promise<void>;
   onPauseToggle: () => Promise<void>;
   onStopRecording: () => Promise<void>;
+  onOpenSettingsPro: () => void;
   onToast: (msg: string) => void;
+}
+
+function formatHoldKeyLabel(key: HoldToDrawKey): string {
+  switch (key) {
+    case 'shift':
+      return 'Shift';
+    case 'alt':
+      return 'Alt';
+    case 'alt_shift':
+      return 'Alt+Shift';
+    case 'off':
+      return 'Off';
+  }
 }
 
 const HOTKEY_LABELS: Record<string, string> = {
@@ -61,10 +83,15 @@ export function renderHomeTab(
   state: HomeTabState,
   cb: HomeTabCallbacks,
 ): void {
-  const { settings, overlayArmed, affinityStatus, recordingStatus, captureConfig } = state;
+  const { settings, entitlements, overlayArmed, affinityStatus, recordingStatus, captureConfig } = state;
   const isRec = recordingStatus.state === 'recording';
   const isPaused = recordingStatus.state === 'paused';
   const isRecordingActive = isRec || isPaused;
+  const isReactMode = settings.studioMode === 'react_podcast' && entitlements.canUseReactionCamera;
+  const isReactSplit = isReactMode && settings.reactLayout !== 'overlay_pip';
+  const reactProLocked = !entitlements.canUseReactionCamera;
+  const holdKeyText = formatHoldKeyLabel(settings.holdToDrawKey);
+  const splitPct = Math.round((settings.reactSplitFraction || 0.5) * 100);
 
   const affinityBadge =
     affinityStatus.status === 'excluded_from_capture'
@@ -129,6 +156,121 @@ export function renderHomeTab(
         </div>
       </div>
 
+      <!-- Studio Mode Switcher: Tutorial vs React / Podcast -->
+      <div class="sc-card">
+        <div class="sc-card-title">
+          <span>Studio Mode</span>
+          <span class="sc-muted">${
+            isRecordingActive
+              ? 'Studio mode & aspect ratio locked while recording (Swap & Ratio stay live!)'
+              : 'Choose between teaching tutorials or split-screen social/podcast reactions'
+          }</span>
+        </div>
+
+        <div class="sc-grid-2" style="margin-bottom:${isReactMode ? '12px' : '0'};">
+          <button
+            type="button"
+            data-studio-mode="tutorial"
+            class="sc-btn ${!isReactMode ? 'sc-btn-primary' : ''}"
+            ${isRecordingActive ? 'disabled' : ''}
+            style="padding:12px 14px;flex-direction:column;align-items:flex-start;text-align:left;white-space:normal;gap:4px;"
+          >
+            <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+              <span style="font-size:14px;font-weight:800;">🎓 Tutorial Mode</span>
+              <span class="sc-badge sc-badge-ok" style="font-size:10px;">Free</span>
+            </div>
+            <span style="font-size:11px;opacity:0.86;font-weight:500;">
+              App-Locked or Full Desktop teaching with 13-tool annotations, Arabic/English callouts & floating camera bubble.
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-studio-mode="react_podcast"
+            class="sc-btn ${isReactMode ? 'sc-btn-primary' : ''}"
+            ${isRecordingActive ? 'disabled' : ''}
+            style="padding:12px 14px;flex-direction:column;align-items:flex-start;text-align:left;white-space:normal;gap:4px;${
+              reactProLocked ? 'border-style:dashed;border-color:rgba(245,158,11,0.55);' : ''
+            }"
+          >
+            <div style="display:flex;align-items:center;justify-content:space-between;width:100%;">
+              <span style="font-size:14px;font-weight:800;">🎙️ React / Podcast Mode</span>
+              <span class="sc-badge sc-badge-pro" style="font-size:10px;">${reactProLocked ? '★ Pro' : '★ Pro Active'}</span>
+            </div>
+            <span style="font-size:11px;opacity:0.86;font-weight:500;">
+              Non-overlapping Side-by-Side (16:9 YouTube/Podcast) or Stacked (9:16 Reels/TikTok/Shorts) split-screen studio.
+            </span>
+          </button>
+        </div>
+
+        ${
+          isReactMode
+            ? `
+              <div style="padding:12px;border-radius:12px;background:rgba(7,11,22,0.72);border:1px solid rgba(129,140,248,0.28);display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    ${(
+                      [
+                        ['side_by_side', '▥ Side-by-Side (16:9)'],
+                        ['stacked_vertical', '▤ Stacked Top/Bottom (9:16)'],
+                        ['overlay_pip', '▣ Overlay PiP'],
+                      ] as [ReactLayout, string][]
+                    )
+                      .map(
+                        ([id, label]) => `
+                        <button type="button" class="sc-btn sc-btn-sm ${settings.reactLayout === id ? 'sc-btn-primary' : ''}" data-react-layout="${id}" ${isRecordingActive ? 'disabled' : ''}>
+                          ${label}
+                        </button>`,
+                      )
+                      .join('')}
+                  </div>
+                  ${
+                    isReactSplit
+                      ? `<button type="button" id="home-react-swap" class="sc-btn sc-btn-sm ${settings.reactSwapPanes ? 'sc-btn-gold' : ''}">
+                           ⇄ ${
+                             settings.reactLayout === 'stacked_vertical'
+                               ? settings.reactSwapPanes
+                                 ? 'You Top / Video Bottom'
+                                 : 'Video Top / You Bottom'
+                               : settings.reactSwapPanes
+                                 ? 'You Left / Video Right'
+                                 : 'Video Left / You Right'
+                           }
+                         </button>`
+                      : ''
+                  }
+                </div>
+
+                ${
+                  isReactSplit
+                    ? `
+                      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px;">
+                        <div style="flex:1;min-width:210px;">
+                          <label class="sc-label" style="margin-bottom:4px;">
+                            <span>Split Ratio (Live)</span>
+                            <span id="home-react-ratio-val">Video ${splitPct}% · Camera ${100 - splitPct}%</span>
+                          </label>
+                          <input type="range" id="home-react-ratio" min="0.30" max="0.70" step="0.05" value="${settings.reactSplitFraction}" style="width:100%;" />
+                        </div>
+
+                        <div style="display:flex;align-items:center;gap:6px;">
+                          <span class="sc-muted">Video Framing:</span>
+                          <button type="button" data-react-fit="fit" class="sc-btn sc-btn-xs ${settings.reactContentFit === 'fit' ? 'sc-btn-primary' : ''}">Fit Full Video</button>
+                          <button type="button" data-react-fit="fill" class="sc-btn sc-btn-xs ${settings.reactContentFit === 'fill' ? 'sc-btn-primary' : ''}">Fill Pane</button>
+                        </div>
+                      </div>
+                      <div class="sc-muted">
+                        Your floating camera stays hidden on your desktop so nothing covers the video you're watching — check your live framing in the invisible HUD mini-preview!
+                      </div>
+                    `
+                    : `<div class="sc-muted">Overlay PiP floats your large corner camera directly over the video target using standard screen dimensions.</div>`
+                }
+              </div>
+            `
+            : ''
+        }
+      </div>
+
       <div class="sc-grid-2">
         <!-- Capture Target Card -->
         <div class="sc-card">
@@ -140,8 +282,8 @@ export function renderHomeTab(
           <div style="display:flex;gap:6px;margin-bottom:12px;">
             ${(
               [
-                ['monitor', '🖥 Full Monitor'],
-                ['window', '🗔 App Window'],
+                ['monitor', '🖥 Full Desktop'],
+                ['window', '🔒 App-Locked'],
                 ['region', '✂ Custom Region'],
               ] as [CaptureTargetMode, string][]
             )
@@ -172,7 +314,7 @@ export function renderHomeTab(
             captureConfig.targetMode === 'window'
               ? `
                 <div class="sc-field">
-                  <label class="sc-label">Single App Window (follows window live)</label>
+                  <label class="sc-label">App-Locked Target Window (stays locked inside this app)</label>
                   <select id="home-window-sel" class="sc-select">
                     <option value="">Select an open application window…</option>
                     ${state.windows
@@ -184,6 +326,9 @@ export function renderHomeTab(
                       )
                       .join('')}
                   </select>
+                </div>
+                <div style="padding:7px 10px;border-radius:8px;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.3);font-size:11px;color:#a7f3d0;">
+                  🔒 <strong>True App-Locked Capture:</strong> Switching to WhatsApp, Explorer, or other apps while recording will <strong>never</strong> appear in your video.
                 </div>
               `
               : captureConfig.targetMode === 'region'
@@ -202,7 +347,7 @@ export function renderHomeTab(
                     </div>
                   </div>
                 `
-                : `<div class="sc-muted">Captures the entire selected monitor with hardware Windows Graphics Capture (WGC).</div>`
+                : `<div class="sc-muted">Captures the full selected desktop monitor — switching across multiple apps is recorded seamlessly.</div>`
           }
         </div>
 
@@ -273,7 +418,13 @@ export function renderHomeTab(
       <div class="sc-card">
         <div class="sc-card-title">
           <span>Global Presenter Hotkeys</span>
-          <span class="sc-muted">Active automatically whenever Overlay is Armed · Hold <code>Alt+Shift</code> for temporary draw</span>
+          <span class="sc-muted">${
+            settings.holdToDrawKey === 'off'
+              ? 'Active whenever Overlay is Armed · Hold-to-Draw key is Off (customize in Settings)'
+              : settings.drawTriggerMode === 'hold_key_while_draw_on'
+                ? `Draw ON + Hold <code>${escapeHtml(holdKeyText)}</code> to draw with 0% text selection (customize in Settings)`
+                : `Draw ON locks screen · Hold <code>${escapeHtml(holdKeyText)}</code> to quick-draw anytime (customize in Settings)`
+          }</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(230px, 1fr));gap:8px;">
           ${state.hotkeys
@@ -293,6 +444,51 @@ export function renderHomeTab(
       </div>
     </div>
   `;
+
+  // Wire Studio Mode & React Layout controls
+  container.querySelectorAll<HTMLButtonElement>('[data-studio-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.studioMode as StudioMode;
+      if (mode === 'react_podcast' && !entitlements.canUseReactionCamera) {
+        cb.onToast('React / Podcast Mode requires SmartCast Pro (or 3-Day Free Trial).');
+        cb.onOpenSettingsPro();
+        return;
+      }
+      void cb.onSelectStudioMode(mode);
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-react-layout]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void cb.onSelectReactLayout(btn.dataset.reactLayout as ReactLayout);
+    });
+  });
+
+  container.querySelector('#home-react-swap')?.addEventListener('click', () => {
+    void cb.onUpdateSettings({ reactSwapPanes: !settings.reactSwapPanes });
+  });
+
+  const reactRatioInput = container.querySelector<HTMLInputElement>('#home-react-ratio');
+  const reactRatioVal = container.querySelector<HTMLElement>('#home-react-ratio-val');
+  reactRatioInput?.addEventListener('input', () => {
+    if (reactRatioVal) {
+      const p = Math.round(Number(reactRatioInput.value) * 100);
+      reactRatioVal.textContent = `Video ${p}% · Camera ${100 - p}%`;
+    }
+  });
+  reactRatioInput?.addEventListener('change', (e) => {
+    void cb.onUpdateSettings({
+      reactSplitFraction: Number((e.target as HTMLInputElement).value),
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-react-fit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void cb.onUpdateSettings({
+        reactContentFit: btn.dataset.reactFit as ReactContentFit,
+      });
+    });
+  });
 
   // Wire events
   container.querySelector('#home-arm-btn')?.addEventListener('click', () => void cb.onArmToggle());

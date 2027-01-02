@@ -1,19 +1,30 @@
+pub mod compositor;
 pub mod encoder;
 pub mod pause_clock;
 pub mod region;
+pub mod split_cam;
 pub mod wgc;
 
 use crate::audio::mixer::PcmAudioMixer;
 use crate::audio::sfx::SAMPLE_RATE;
 use crate::audio::wasapi::{WasapiCapturePipeline, CHUNK_FRAMES_20MS};
+use crate::capture::compositor::{
+    blend_stage_overlay_onto_window_bgra, composite_split_frame_bgra, compute_split_panes,
+    resolve_react_output_dimensions,
+};
 use crate::capture::encoder::{blit_crop_letterbox_bgra, MediaFoundationEncoder, Mp4EncoderConfig};
 use crate::capture::pause_clock::PauseOffsetClock;
 use crate::capture::region::{
     resolve_bitrate_bps, resolve_even_crop, resolve_output_dimensions, CropRect,
 };
+use crate::capture::split_cam::{SplitCameraFeedManager, SplitCameraFrame};
 use crate::capture::wgc::WgcMonitorCapture;
-use crate::storage::settings::{AppSettings, AudioMode, CaptureTargetMode};
-use crate::win32::monitors::{enumerate_monitors, get_window_live_rect, MonitorInfo};
+use crate::storage::settings::{
+    AppSettings, AudioMode, CaptureTargetMode, ReactContentFit, ReactLayout, StudioMode,
+};
+use crate::win32::monitors::{
+    enumerate_monitors, get_window_live_rect, is_window_minimized, is_window_valid, MonitorInfo,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -34,13 +45,41 @@ pub enum RecordingState {
     Paused,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartRecordingRequest {
     pub monitor_id: Option<String>,
     pub target_mode: CaptureTargetMode,
     pub window_hwnd: Option<isize>,
     pub custom_region: Option<CropRect>,
+    #[serde(default)]
+    pub studio_mode: Option<StudioMode>,
+    #[serde(default)]
+    pub react_layout: Option<ReactLayout>,
+    #[serde(default)]
+    pub react_split_fraction: Option<f32>,
+    #[serde(default)]
+    pub react_swap_panes: Option<bool>,
+    #[serde(default)]
+    pub react_content_fit: Option<ReactContentFit>,
+}
+
+/// Live-mutable React / Podcast split layout controls read per frame during an active split recording.
+#[derive(Debug, Clone, Copy)]
+pub struct ReactLiveLayout {
+    pub split_fraction: f32,
+    pub swap_panes: bool,
+    pub content_fit: ReactContentFit,
+}
+
+impl Default for ReactLiveLayout {
+    fn default() -> Self {
+        Self {
+            split_fraction: 0.50,
+            swap_panes: false,
+            content_fit: ReactContentFit::Fit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +89,8 @@ pub struct RecordingStatusPayload {
     pub elapsed_ms: u64,
     pub output_path: Option<String>,
     pub hardware_encoder: bool,
+    #[serde(default)]
+    pub target_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -189,6 +230,7 @@ impl RecordingController {
                 elapsed_ms: session.pause_clock.elapsed_active_ms(now_us),
                 output_path: Some(session.output_path.to_string_lossy().to_string()),
                 hardware_encoder: session.hardware_encoder,
+                target_notice: None,
             }
         } else {
             RecordingStatusPayload {
@@ -199,6 +241,7 @@ impl RecordingController {
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 hardware_encoder: false,
+                target_notice: None,
             }
         }
     }
@@ -208,6 +251,9 @@ impl RecordingController {
         app: &AppHandle,
         request: StartRecordingRequest,
         settings: AppSettings,
+        stage_hwnd: isize,
+        split_cam_frame: Arc<Mutex<Option<SplitCameraFrame>>>,
+        react_live_layout: Arc<Mutex<ReactLiveLayout>>,
     ) -> Result<RecordingStatusPayload, String> {
         if self.session.is_some() {
             return Err("A recording session is already active".to_string());
@@ -253,12 +299,34 @@ impl RecordingController {
             }
         };
 
+        let studio_mode = request.studio_mode.unwrap_or(settings.studio_mode);
+        let react_layout = request.react_layout.unwrap_or(settings.react_layout);
+        let is_split_react =
+            studio_mode == StudioMode::ReactPodcast && react_layout != ReactLayout::OverlayPip;
+
+        if let Ok(mut live) = react_live_layout.lock() {
+            live.split_fraction = request
+                .react_split_fraction
+                .unwrap_or(settings.react_split_fraction)
+                .clamp(0.30, 0.70);
+            live.swap_panes = request
+                .react_swap_panes
+                .unwrap_or(settings.react_swap_panes);
+            live.content_fit = request
+                .react_content_fit
+                .unwrap_or(settings.react_content_fit);
+        }
+
         let fps = (settings.video_fps as u32).clamp(24, 60);
-        let (out_w, out_h) = resolve_output_dimensions(
-            initial_local_crop.width,
-            initial_local_crop.height,
-            settings.video_resolution,
-        );
+        let (out_w, out_h) = if is_split_react {
+            resolve_react_output_dimensions(react_layout, settings.video_resolution)
+        } else {
+            resolve_output_dimensions(
+                initial_local_crop.width,
+                initial_local_crop.height,
+                settings.video_resolution,
+            )
+        };
         let bitrate_bps = resolve_bitrate_bps(settings.bitrate_preset, out_w, out_h, fps);
         let include_audio = settings.audio_mode != AudioMode::Mute;
 
@@ -308,6 +376,11 @@ impl RecordingController {
                     monitor_rect,
                     target_mode: request.target_mode,
                     window_hwnd: request.window_hwnd,
+                    stage_hwnd,
+                    is_split_react,
+                    react_layout,
+                    split_cam_frame,
+                    react_live_layout,
                     initial_local_crop,
                     encoder_config: Mp4EncoderConfig {
                         width: out_w,
@@ -507,6 +580,11 @@ struct WorkerParams {
     monitor_rect: CropRect,
     target_mode: CaptureTargetMode,
     window_hwnd: Option<isize>,
+    stage_hwnd: isize,
+    is_split_react: bool,
+    react_layout: ReactLayout,
+    split_cam_frame: Arc<Mutex<Option<SplitCameraFrame>>>,
+    react_live_layout: Arc<Mutex<ReactLiveLayout>>,
     initial_local_crop: CropRect,
     encoder_config: Mp4EncoderConfig,
     output_path: PathBuf,
@@ -522,12 +600,34 @@ struct WorkerParams {
 }
 
 fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
-    let mut wgc = match WgcMonitorCapture::start_for_monitor(params.hmonitor) {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = params.init_tx.send(Err(err.clone()));
-            return Err(err);
+    let mut wgc = if params.target_mode == CaptureTargetMode::Window {
+        let hwnd = params
+            .window_hwnd
+            .ok_or_else(|| "App-Locked Window mode requires a valid target window".to_string())?;
+        match WgcMonitorCapture::start_for_window(hwnd, true) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = params.init_tx.send(Err(err.clone()));
+                return Err(err);
+            }
         }
+    } else {
+        match WgcMonitorCapture::start_for_monitor(params.hmonitor) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = params.init_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        }
+    };
+
+    // Dual-WGC secondary capture for transparent `viewer-stage` ONLY in App-Locked Window mode
+    // (Monitor & Region modes already capture `viewer-stage` via DWM — zero double-rendering).
+    let mut stage_wgc = if params.target_mode == CaptureTargetMode::Window && params.stage_hwnd != 0
+    {
+        WgcMonitorCapture::start_for_window(params.stage_hwnd, false).ok()
+    } else {
+        None
     };
 
     let mut encoder = match MediaFoundationEncoder::create(&params.output_path, params.encoder_config)
@@ -570,9 +670,14 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
 
     let mut raw_frame_bgra: Vec<u8> = Vec::new();
     let mut raw_frame_size: (u32, u32) = (0, 0);
+    let mut stage_frame_bgra: Vec<u8> = Vec::new();
+    let mut stage_frame_size: (u32, u32) = (0, 0);
+    let mut composed_window_bgra: Vec<u8> = Vec::new();
+    let mut cam_rgba_scratch: Vec<u8> = Vec::new();
     let mut encoded_bgra: Vec<u8> =
         vec![0u8; (params.encoder_config.width * params.encoder_config.height * 4) as usize];
-    let mut current_local_crop = params.initial_local_crop;
+    let current_local_crop = params.initial_local_crop;
+    let mut target_notice: Option<String> = None;
 
     let mut next_video_tick = Instant::now();
     let mut next_rms_emit = Instant::now();
@@ -602,6 +707,11 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
             if let Ok(Some(sz)) = wgc.poll_frame(&mut raw_frame_bgra) {
                 raw_frame_size = sz;
             }
+            if let Some(swgc) = &mut stage_wgc {
+                if let Ok(Some(sz)) = swgc.poll_frame(&mut stage_frame_bgra) {
+                    stage_frame_size = sz;
+                }
+            }
             if now >= next_status_emit {
                 let now_us = params.origin_instant.elapsed().as_micros() as i64;
                 let _ = params.app.emit(
@@ -611,6 +721,7 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
                         elapsed_ms: params.pause_clock.elapsed_active_ms(now_us),
                         output_path: Some(output_path_str.clone()),
                         hardware_encoder,
+                        target_notice: target_notice.clone(),
                     },
                 );
                 next_status_emit = now + status_interval;
@@ -622,9 +733,33 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
             next_video_tick = now;
         }
 
-        // 1. Poll WGC for freshest desktop frame
-        if let Ok(Some(sz)) = wgc.poll_frame(&mut raw_frame_bgra) {
-            raw_frame_size = sz;
+        // 1. Poll primary WGC (and optional viewer-stage WGC in App-Locked mode)
+        let mut window_held_state = false;
+        if params.target_mode == CaptureTargetMode::Window {
+            if let Some(hwnd) = params.window_hwnd {
+                if !is_window_valid(hwnd) {
+                    window_held_state = true;
+                    target_notice =
+                        Some("Target app closed — holding last frame until Stop".to_string());
+                } else if is_window_minimized(hwnd) {
+                    window_held_state = true;
+                    target_notice =
+                        Some("Target app minimized — holding last frame".to_string());
+                } else {
+                    target_notice = None;
+                }
+            }
+        }
+
+        if !window_held_state {
+            if let Ok(Some(sz)) = wgc.poll_frame(&mut raw_frame_bgra) {
+                raw_frame_size = sz;
+            }
+        }
+        if let Some(swgc) = &mut stage_wgc {
+            if let Ok(Some(sz)) = swgc.poll_frame(&mut stage_frame_bgra) {
+                stage_frame_size = sz;
+            }
         }
 
         // 2. Encode video frame at target FPS cadence
@@ -634,35 +769,110 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
                 next_video_tick = now + frame_interval;
             }
 
-            // Track live window position/size in Single App Window mode
-            if params.target_mode == CaptureTargetMode::Window {
-                if let Some(hwnd) = params.window_hwnd {
-                    if let Some(live_rect) = get_window_live_rect(hwnd) {
-                        current_local_crop = resolve_even_crop(
-                            CropRect {
-                                x: live_rect.x,
-                                y: live_rect.y,
-                                width: live_rect.width,
-                                height: live_rect.height,
-                            },
-                            params.monitor_rect,
-                        );
-                    }
-                }
-            }
-
             let now_us = params.origin_instant.elapsed().as_micros() as i64;
             if let Some(pts_us) = params.pause_clock.adjusted_pts_us(now_us) {
                 if raw_frame_size.0 > 0 && raw_frame_size.1 > 0 {
-                    blit_crop_letterbox_bgra(
-                        &raw_frame_bgra,
-                        raw_frame_size.0,
-                        raw_frame_size.1,
-                        current_local_crop,
-                        encoder.width(),
-                        encoder.height(),
-                        &mut encoded_bgra,
-                    );
+                    // Prepare content pixels (pre-blending viewer-stage in App-Locked Window mode)
+                    let (content_slice, content_w, content_h, content_crop): (
+                        &[u8],
+                        u32,
+                        u32,
+                        CropRect,
+                    ) = if params.target_mode == CaptureTargetMode::Window {
+                        let full_win_crop = CropRect {
+                            x: 0,
+                            y: 0,
+                            width: raw_frame_size.0,
+                            height: raw_frame_size.1,
+                        };
+                        if !window_held_state
+                            && stage_frame_size.0 > 0
+                            && stage_frame_size.1 > 0
+                        {
+                            let (win_local_x, win_local_y) = params
+                                .window_hwnd
+                                .and_then(get_window_live_rect)
+                                .map(|r| {
+                                    (r.x - params.monitor_rect.x, r.y - params.monitor_rect.y)
+                                })
+                                .unwrap_or((0, 0));
+                            blend_stage_overlay_onto_window_bgra(
+                                &raw_frame_bgra,
+                                raw_frame_size.0,
+                                raw_frame_size.1,
+                                &stage_frame_bgra,
+                                stage_frame_size.0,
+                                stage_frame_size.1,
+                                win_local_x,
+                                win_local_y,
+                                &mut composed_window_bgra,
+                            );
+                            (
+                                &composed_window_bgra,
+                                raw_frame_size.0,
+                                raw_frame_size.1,
+                                full_win_crop,
+                            )
+                        } else {
+                            (
+                                &raw_frame_bgra,
+                                raw_frame_size.0,
+                                raw_frame_size.1,
+                                full_win_crop,
+                            )
+                        }
+                    } else {
+                        (
+                            &raw_frame_bgra,
+                            raw_frame_size.0,
+                            raw_frame_size.1,
+                            current_local_crop,
+                        )
+                    };
+
+                    if params.is_split_react {
+                        let live = params
+                            .react_live_layout
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or_default();
+                        let panes = compute_split_panes(
+                            params.react_layout,
+                            live.split_fraction,
+                            live.swap_panes,
+                            encoder.width(),
+                            encoder.height(),
+                        );
+                        let cam_opt = SplitCameraFeedManager::read_fresh_frame(
+                            &params.split_cam_frame,
+                            &mut cam_rgba_scratch,
+                        )
+                        .map(|(cw, ch)| (cam_rgba_scratch.as_slice(), cw, ch));
+
+                        composite_split_frame_bgra(
+                            content_slice,
+                            content_w,
+                            content_h,
+                            content_crop,
+                            live.content_fit,
+                            cam_opt,
+                            panes,
+                            encoder.width(),
+                            encoder.height(),
+                            &mut encoded_bgra,
+                        );
+                    } else {
+                        blit_crop_letterbox_bgra(
+                            content_slice,
+                            content_w,
+                            content_h,
+                            content_crop,
+                            encoder.width(),
+                            encoder.height(),
+                            &mut encoded_bgra,
+                        );
+                    }
+
                     if encoder
                         .write_bgra_frame(&encoded_bgra, pts_us * 10, frame_dur_100ns)
                         .is_ok()
@@ -734,6 +944,7 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
                     elapsed_ms: params.pause_clock.elapsed_active_ms(now_us),
                     output_path: Some(output_path_str.clone()),
                     hardware_encoder,
+                    target_notice: target_notice.clone(),
                 },
             );
             next_status_emit = now + status_interval;
@@ -751,6 +962,7 @@ fn run_recording_worker(params: WorkerParams) -> Result<(), String> {
     if let Some(mut audio) = wasapi.take() {
         audio.stop();
     }
+    drop(stage_wgc);
     drop(wgc);
 
     // Ensure at least one video sample is written before Finalize() so an immediate
@@ -797,6 +1009,7 @@ mod tests {
             elapsed_ms: 12_345,
             output_path: Some("C:\\Videos\\SmartCast\\test.mp4".to_string()),
             hardware_encoder: true,
+            target_notice: None,
         };
         let json = serde_json::to_string(&status).expect("serialize status");
         assert!(json.contains("\"state\":\"paused\""));

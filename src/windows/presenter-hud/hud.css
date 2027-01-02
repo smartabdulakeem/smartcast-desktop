@@ -472,3 +472,135 @@
   font-weight: 700;
   pointer-events: none;
 }
+
+.hud-draw-active-badge {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 53;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  background: rgba(79, 70, 229, 0.92);
+  border: 1px solid rgba(199, 210, 254, 0.55);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.hud-cam-waiting-badge {
+  position: fixed;
+  z-index: 54;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px 7px 12px;
+  border-radius: 999px;
+  background: rgba(11, 17, 32, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(12px);
+}
+
+/* Invisible React / Podcast Live Studio Mini-Preview */
+.hud-react-preview {
+  position: fixed;
+  z-index: 51;
+  width: 236px;
+  border-radius: 14px;
+  background: rgba(11, 17, 32, 0.94);
+  border: 1px solid rgba(129, 140, 248, 0.42);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.hud-react-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  background: rgba(30, 41, 59, 0.72);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 11px;
+  font-weight: 700;
+  color: #e2e8f0;
+  cursor: grab;
+}
+
+.hud-react-preview-head:active {
+  cursor: grabbing;
+}
+
+.hud-react-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 8px #f59e0b;
+}
+
+.hud-react-dot.live {
+  background: #10b981;
+  box-shadow: 0 0 8px #10b981;
+}
+
+.hud-react-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+}
+
+.hud-react-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 116px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #020617;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.hud-react-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.hud-react-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.84);
+}
+
+.hud-react-meta {
+  font-size: 10px;
+  color: #94a3b8;
+  text-align: center;
+  font-weight: 600;
+}
+
+.hud-react-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}

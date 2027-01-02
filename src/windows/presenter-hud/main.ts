@@ -20,16 +20,19 @@ import {
   type CameraRectSync,
   type CaptureConfigSync,
   type CropRect,
+  type HoldDrawStatePayload,
   type HotkeyEventPayload,
   type MonitorInfo,
   type RecordingStatusPayload,
   type ScreenRect,
+  type SplitCamFeedInfo,
   type TrayActionPayload,
   type WindowTargetInfo,
 } from '../../shared/ipc';
 import { EdgePillController } from './edge-pill';
 import { LiveWriterController } from './live-writer';
 import { QuickPanelController } from './quick-panel';
+import { ReactPreviewController } from './react-preview';
 import { RegionSelectorController } from './region-selector';
 import { SyncedControlsController } from './synced-controls';
 
@@ -114,11 +117,28 @@ async function bootstrapPresenterHud(): Promise<void> {
   fallbackToast.style.display = 'none';
   root.appendChild(fallbackToast);
 
+  const drawActiveBadge = document.createElement('div');
+  drawActiveBadge.className = 'hud-draw-active-badge';
+  drawActiveBadge.style.display = 'none';
+  drawActiveBadge.textContent = '✎ Drawing Locked (0% Text Selection)';
+  root.appendChild(drawActiveBadge);
+
+  let hudToastTimer: number | null = null;
+  const showHudNotice = (msg: string) => {
+    fallbackToast.textContent = msg;
+    fallbackToast.style.display = 'block';
+    if (hudToastTimer !== null) window.clearTimeout(hudToastTimer);
+    hudToastTimer = window.setTimeout(() => {
+      applyFallbackAffinityVisibility();
+    }, 3600);
+  };
+
   let edgePill!: EdgePillController;
   let quickPanel!: QuickPanelController;
   let liveWriter!: LiveWriterController;
   let syncedControls!: SyncedControlsController;
   let regionSelector!: RegionSelectorController;
+  let reactPreview!: ReactPreviewController;
 
   const publishHitRects = () => {
     const rects: ScreenRect[] = [];
@@ -131,6 +151,8 @@ async function bootstrapPresenterHud(): Promise<void> {
       if (qpRect) rects.push(qpRect);
       const lwRect = liveWriter?.getHitRect();
       if (lwRect) rects.push(lwRect);
+      const rpRect = reactPreview?.getHitRect();
+      if (rpRect) rects.push(rpRect);
       if (syncedControls) {
         rects.push(...syncedControls.getHitRects());
       }
@@ -171,6 +193,9 @@ async function bootstrapPresenterHud(): Promise<void> {
     if (isFallback && currentRec.state === 'recording') {
       fallbackToast.textContent =
         'Auto-hide mode active (Windows < 2004) · Press Ctrl+Shift+P to pause & reveal HUD';
+      fallbackToast.style.display = 'block';
+    } else if (currentRec.targetNotice) {
+      fallbackToast.textContent = `🔒 ${currentRec.targetNotice}`;
       fallbackToast.style.display = 'block';
     } else {
       fallbackToast.style.display = 'none';
@@ -214,6 +239,7 @@ async function bootstrapPresenterHud(): Promise<void> {
       edgePill.applyAppearance(saved.edgePillSide, saved.edgePillOpacity);
       quickPanel.updateData({ settings: saved });
       liveWriter.updateContext(saved, currentEntitlements);
+      reactPreview?.updateContext(saved, currentEntitlements);
       if (patch.cameraLayoutMode) {
         await emitSync(SYNC_EVENTS.CAMERA_CMD, {
           type: 'set_layout',
@@ -250,17 +276,34 @@ async function bootstrapPresenterHud(): Promise<void> {
     }
 
     try {
+      const isSplitReact =
+        currentSettings.studioMode === 'react_podcast' &&
+        currentSettings.reactLayout !== 'overlay_pip' &&
+        currentEntitlements.canUseReactionCamera;
+      if (isSplitReact) {
+        await api.startSplitCamFeed();
+        if (!cameraVisible) {
+          cameraVisible = true;
+          await emitSync(SYNC_EVENTS.CAMERA_CMD, { type: 'set_visible', visible: true });
+        }
+      }
+
       const status = await api.startRecording({
         monitorId: captureConfig.monitorId,
         targetMode: captureConfig.targetMode,
         windowHwnd: captureConfig.windowHwnd,
         customRegion: captureConfig.customRegion,
+        studioMode: currentSettings.studioMode,
+        reactLayout: currentSettings.reactLayout,
+        reactSplitFraction: currentSettings.reactSplitFraction,
+        reactSwapPanes: currentSettings.reactSwapPanes,
+        reactContentFit: currentSettings.reactContentFit,
       });
       currentRec = status;
       updateTimerUi();
       updatePillUi();
-    } catch {
-      // Dashboard displays detailed recording errors if needed
+    } catch (err) {
+      showHudNotice(`⚠ ${String(err)}`);
     }
   };
 
@@ -508,7 +551,22 @@ async function bootstrapPresenterHud(): Promise<void> {
         splitFraction: fraction,
       });
     },
+    onCameraDismiss: () => {
+      cameraVisible = false;
+      void emitSync(SYNC_EVENTS.CAMERA_CMD, { type: 'set_visible', visible: false });
+      updatePillUi();
+    },
     onHitRectsChanged: () => publishHitRects(),
+  });
+
+  reactPreview = new ReactPreviewController(root, currentSettings, currentEntitlements, {
+    onSwapPanes: () => {
+      void persistSettingsPatch({ reactSwapPanes: !currentSettings.reactSwapPanes });
+    },
+    onSetSplitFraction: (fraction) => {
+      void persistSettingsPatch({ reactSplitFraction: fraction });
+    },
+    onChanged: () => publishHitRects(),
   });
 
   regionSelector = new RegionSelectorController(root, {
@@ -529,7 +587,7 @@ async function bootstrapPresenterHud(): Promise<void> {
   });
 
   await listenEvent<CameraRectSync>(SYNC_EVENTS.CAMERA_RECT, (sync) => {
-    cameraVisible = sync.visible;
+    cameraVisible = sync.visible || Boolean(sync.waitingLabel);
     syncedControls.updateCamera(sync);
     updatePillUi();
   });
@@ -539,6 +597,7 @@ async function bootstrapPresenterHud(): Promise<void> {
     edgePill.applyAppearance(next.edgePillSide, next.edgePillOpacity);
     quickPanel.updateData({ settings: next });
     liveWriter.updateContext(next, currentEntitlements);
+    reactPreview.updateContext(next, currentEntitlements);
     publishHitRects();
   });
 
@@ -546,7 +605,37 @@ async function bootstrapPresenterHud(): Promise<void> {
     currentEntitlements = next;
     quickPanel.updateData({ entitlements: next });
     liveWriter.updateContext(currentSettings, next);
+    reactPreview.updateContext(currentSettings, next);
   });
+
+  await listenEvent<HoldDrawStatePayload>(RUST_EVENTS.HOLD_DRAW_STATE, (payload) => {
+    if (payload.active) {
+      const keyLabel =
+        currentSettings.holdToDrawKey === 'shift'
+          ? 'Shift'
+          : currentSettings.holdToDrawKey === 'alt'
+            ? 'Alt'
+            : currentSettings.holdToDrawKey === 'alt_shift'
+              ? 'Alt+Shift'
+              : '';
+      drawActiveBadge.textContent =
+        currentSettings.drawTriggerMode === 'hold_key_while_draw_on' && keyLabel
+          ? `✎ ${keyLabel} Held — Drawing Locked`
+          : '✎ Drawing Locked (0% Text Selection)';
+      drawActiveBadge.style.display = 'inline-flex';
+    } else {
+      drawActiveBadge.style.display = 'none';
+    }
+  });
+
+  await listenEvent<SplitCamFeedInfo | null>(RUST_EVENTS.SPLIT_CAM_FEED, (feed) => {
+    reactPreview.setPreviewUrl(feed?.previewWsUrl ?? null);
+  });
+
+  const initialFeed = await api.getSplitCamFeed().catch(() => null);
+  if (initialFeed?.previewWsUrl) {
+    reactPreview.setPreviewUrl(initialFeed.previewWsUrl);
+  }
 
   await listenEvent<CalloutDeck[]>(SYNC_EVENTS.DECKS_UPDATED, (nextDecks) => {
     currentDecks = nextDecks;

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  computeCameraWaitingBadgeRect,
   computeSyncedCameraHandleRect,
   computeSyncedWordBarRect,
+  stripFocusMarkersForPreview,
   type RectBox,
 } from '../presenter-hud/synced-controls';
 
@@ -117,5 +119,27 @@ describe('synced-controls coordinate geometry', () => {
           halfBottomRect.y,
       ),
     ).toBeLessThanOrEqual(2);
+  });
+
+  it('test_camera_waiting_badge_centers_over_camera_slot_and_clamps_to_viewport', () => {
+    const badge = computeCameraWaitingBadgeRect(
+      { x: 1680, y: 840, width: 200, height: 200 },
+      1920,
+      1080,
+      236,
+      40,
+    );
+    expect(badge.x).toBeGreaterThanOrEqual(8);
+    expect(badge.x + badge.width).toBeLessThanOrEqual(1920 - 8);
+    expect(badge.y).toBeGreaterThanOrEqual(8);
+    expect(badge.y + badge.height).toBeLessThanOrEqual(1080 - 8);
+
+    // Strip raw ** focus markers cleanly for deck preview buttons
+    expect(stripFocusMarkersForPreview('Welcome to **SmartCast** Desktop')).toBe(
+      'Welcome to SmartCast Desktop',
+    );
+    expect(stripFocusMarkersForPreview('بِسْمِ **اللّٰهِ** الرَّحْمٰنِ')).toBe(
+      'بِسْمِ اللّٰهِ الرَّحْمٰنِ',
+    );
   });
 });

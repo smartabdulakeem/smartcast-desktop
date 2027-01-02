@@ -3,8 +3,11 @@ import type {
   AppSettings,
   CalloutCard,
   CalloutDeck,
+  CameraLayoutMode,
   CameraSourceMode,
   ProEntitlements,
+  ReactLayout,
+  StudioMode,
 } from '../../core/types';
 import {
   api,
@@ -101,6 +104,8 @@ async function bootstrapDashboard(): Promise<void> {
     viewerWsUrl: phoneSession0?.viewerWsUrl ?? null,
   };
   let camSubTab: CameraSourceMode = settings0.cameraSourceMode || 'system';
+  let lastTutorialCameraLayout: CameraLayoutMode =
+    settings0.cameraLayoutMode === 'corner_large' ? 'bubble' : settings0.cameraLayoutMode;
   let usbDevices: UsbAndroidDevicesResult | null = null;
   let webcams: MediaDeviceInfo[] = [];
 
@@ -143,6 +148,87 @@ async function bootstrapDashboard(): Promise<void> {
     renderApp();
   };
 
+  const ensureSplitFeedForCurrentMode = async () => {
+    const isSplit =
+      settings.studioMode === 'react_podcast' &&
+      settings.reactLayout !== 'overlay_pip' &&
+      entitlements.canUseReactionCamera;
+    if (isSplit && overlayArmed) {
+      await api.startSplitCamFeed().catch(() => {});
+      await emitSync(SYNC_EVENTS.CAMERA_CMD, { type: 'set_visible', visible: true });
+    } else if (!isSplit) {
+      await api.stopSplitCamFeed().catch(() => {});
+    }
+  };
+
+  const selectStudioMode = async (mode: StudioMode) => {
+    if (mode === settings.studioMode) return;
+    const patch: Partial<AppSettings> = { studioMode: mode };
+    if (mode === 'react_podcast') {
+      if (settings.cameraLayoutMode !== 'corner_large') {
+        lastTutorialCameraLayout = settings.cameraLayoutMode;
+      }
+      if (settings.reactLayout === 'overlay_pip') {
+        patch.cameraLayoutMode = 'corner_large';
+      }
+      if (settings.audioMode === 'mic_only' || settings.audioMode === 'mic_sfx') {
+        patch.audioMode = 'mic_internal_sfx';
+        showToast('Enabled Mic + Desktop Audio for React / Podcast Mode');
+      }
+    } else {
+      patch.cameraLayoutMode = lastTutorialCameraLayout;
+    }
+    await updateSettings(patch);
+    await ensureSplitFeedForCurrentMode();
+  };
+
+  const selectReactLayout = async (layout: ReactLayout) => {
+    const patch: Partial<AppSettings> = { reactLayout: layout };
+    if (layout === 'overlay_pip') {
+      if (settings.cameraLayoutMode !== 'corner_large') {
+        lastTutorialCameraLayout = settings.cameraLayoutMode;
+      }
+      patch.cameraLayoutMode = 'corner_large';
+    } else if (settings.cameraLayoutMode === 'corner_large') {
+      patch.cameraLayoutMode = lastTutorialCameraLayout;
+    }
+    await updateSettings(patch);
+    await ensureSplitFeedForCurrentMode();
+  };
+
+  const startRecordingFlow = async () => {
+    const isSplitReact =
+      settings.studioMode === 'react_podcast' &&
+      settings.reactLayout !== 'overlay_pip' &&
+      entitlements.canUseReactionCamera;
+
+    if (isSplitReact) {
+      // Auto-arm overlay + start loopback split-cam feed + auto-enable camera so split camera pane is live
+      if (!overlayArmed) {
+        const res = await api.armOverlay(captureConfig.monitorId);
+        overlayArmed = res.armed;
+        affinityStatus = res.affinityStatus;
+        await new Promise((r) => setTimeout(r, 360));
+      }
+      await api.startSplitCamFeed();
+      await emitSync(SYNC_EVENTS.CAMERA_CMD, { type: 'set_visible', visible: true });
+      await new Promise((r) => setTimeout(r, 220));
+    }
+
+    recordingStatus = await api.startRecording({
+      monitorId: captureConfig.monitorId,
+      targetMode: captureConfig.targetMode,
+      windowHwnd: captureConfig.windowHwnd,
+      customRegion: captureConfig.customRegion,
+      studioMode: settings.studioMode,
+      reactLayout: settings.reactLayout,
+      reactSplitFraction: settings.reactSplitFraction,
+      reactSwapPanes: settings.reactSwapPanes,
+      reactContentFit: settings.reactContentFit,
+    });
+    renderApp();
+  };
+
   const renderApp = () => {
     stopDashboardWebcamPreview();
     destroySettingsPreviewAnimator();
@@ -161,7 +247,7 @@ async function bootstrapDashboard(): Promise<void> {
             <span class="sc-logo-mark">SC</span>
             <div>
               <div style="font-weight:800;font-size:15px;letter-spacing:-0.01em;">SmartCast Desktop</div>
-              <div style="font-size:11px;color:var(--text-muted);">Invisible Presenter Studio · v1.0.0</div>
+              <div style="font-size:11px;color:var(--text-muted);">Invisible Presenter Studio · v1.1.0</div>
             </div>
           </div>
 
@@ -208,6 +294,7 @@ async function bootstrapDashboard(): Promise<void> {
         mount,
         {
           settings,
+          entitlements,
           overlayArmed,
           affinityStatus,
           monitors,
@@ -219,6 +306,8 @@ async function bootstrapDashboard(): Promise<void> {
         },
         {
           onUpdateSettings: updateSettings,
+          onSelectStudioMode: selectStudioMode,
+          onSelectReactLayout: selectReactLayout,
           onUpdateCaptureConfig: (next) => {
             captureConfig = next;
             renderApp();
@@ -246,6 +335,8 @@ async function bootstrapDashboard(): Promise<void> {
                 overlayArmed = res.armed;
                 affinityStatus = res.affinityStatus;
                 await emitSync(SYNC_EVENTS.CAPTURE_CONFIG, captureConfig);
+                await new Promise((r) => setTimeout(r, 260));
+                await ensureSplitFeedForCurrentMode();
                 showToast(`Overlay armed on ${res.monitor.name}`);
               }
               renderApp();
@@ -270,13 +361,7 @@ async function bootstrapDashboard(): Promise<void> {
           },
           onStartRecording: async () => {
             try {
-              recordingStatus = await api.startRecording({
-                monitorId: captureConfig.monitorId,
-                targetMode: captureConfig.targetMode,
-                windowHwnd: captureConfig.windowHwnd,
-                customRegion: captureConfig.customRegion,
-              });
-              renderApp();
+              await startRecordingFlow();
             } catch (err) {
               showToast(String(err));
             }
@@ -306,6 +391,10 @@ async function bootstrapDashboard(): Promise<void> {
             } catch (err) {
               showToast(String(err));
             }
+          },
+          onOpenSettingsPro: () => {
+            activeTab = 'settings';
+            renderApp();
           },
           onToast: showToast,
         },
@@ -455,13 +544,7 @@ async function bootstrapDashboard(): Promise<void> {
     } else if (ev.action === 'toggle_record' && !overlayArmed) {
       if (recordingStatus.state === 'idle') {
         try {
-          recordingStatus = await api.startRecording({
-            monitorId: captureConfig.monitorId,
-            targetMode: captureConfig.targetMode,
-            windowHwnd: captureConfig.windowHwnd,
-            customRegion: captureConfig.customRegion,
-          });
-          renderApp();
+          await startRecordingFlow();
         } catch (err) {
           showToast(String(err));
         }

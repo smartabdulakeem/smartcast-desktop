@@ -112,7 +112,7 @@ export function renderDecksTab(
                   <button type="button" data-select-card="${escapeHtml(c.id)}" dir="auto" class="sc-btn sc-btn-xs ${
                     c.id === activeCard?.id ? 'sc-btn-primary' : ''
                   }" style="max-width:210px;overflow:hidden;text-overflow:ellipsis;">
-                    ${idx + 1}. ${escapeHtml(c.text.slice(0, 26) || 'Empty card')}
+                    ${idx + 1}. ${escapeHtml(c.text.replace(/\*\*/g, '').slice(0, 26) || 'Empty card')}
                   </button>`,
                   )
                   .join('')}

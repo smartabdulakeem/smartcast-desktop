@@ -140,7 +140,37 @@ impl HitTestRouter {
         self.live_writer_focused = false;
     }
 
+    pub fn is_over_hud(
+        &self,
+        cursor_x: i32,
+        cursor_y: i32,
+        monitor_origin: (i32, i32),
+        scale_factor: f64,
+    ) -> bool {
+        self.hud_rects.iter().any(|rect| {
+            PhysicalRect::from_logical(*rect, monitor_origin, scale_factor)
+                .contains(cursor_x, cursor_y)
+        })
+    }
+
+    pub fn is_over_stage_interactive(
+        &self,
+        cursor_x: i32,
+        cursor_y: i32,
+        monitor_origin: (i32, i32),
+        scale_factor: f64,
+    ) -> bool {
+        self.stage_interactive_rects.iter().any(|rect| {
+            PhysicalRect::from_logical(*rect, monitor_origin, scale_factor)
+                .contains(cursor_x, cursor_y)
+        })
+    }
+
     /// Computes exact click-through and activation flags for both overlay windows given the physical Win32 cursor.
+    ///
+    /// Note: Screen drawing is intercepted at the OS level by `win32::draw_hook` (`WH_MOUSE_LL`)
+    /// so `viewer-stage` stays click-through except when hovering draggable stage elements
+    /// (camera bubble or callout card), avoiding transparent WebView2 alpha hit-test leakage.
     pub fn resolve_window_passthrough(
         &self,
         cursor_x: i32,
@@ -148,10 +178,7 @@ impl HitTestRouter {
         monitor_origin: (i32, i32),
         scale_factor: f64,
     ) -> PassthroughDecision {
-        let over_hud = self.hud_rects.iter().any(|rect| {
-            PhysicalRect::from_logical(*rect, monitor_origin, scale_factor)
-                .contains(cursor_x, cursor_y)
-        });
+        let over_hud = self.is_over_hud(cursor_x, cursor_y, monitor_origin, scale_factor);
 
         if over_hud {
             return PassthroughDecision {
@@ -161,14 +188,12 @@ impl HitTestRouter {
             };
         }
 
-        let over_stage_interactive = self.stage_interactive_rects.iter().any(|rect| {
-            PhysicalRect::from_logical(*rect, monitor_origin, scale_factor)
-                .contains(cursor_x, cursor_y)
-        });
+        let over_stage_interactive =
+            self.is_over_stage_interactive(cursor_x, cursor_y, monitor_origin, scale_factor);
 
         PassthroughDecision {
             hud_transparent: true,
-            stage_transparent: !(self.draw_mode || over_stage_interactive),
+            stage_transparent: !over_stage_interactive,
             hud_activatable: self.live_writer_focused,
         }
     }
@@ -439,17 +464,21 @@ mod tests {
             }
         );
 
-        // 3. Cursor outside HUD with draw_mode = true -> HUD passes through, stage captures drawing
+        // 3. Cursor outside HUD with draw_mode = true -> stage stays click-through because
+        //    OS-level WH_MOUSE_LL (`draw_hook`) owns stroke capture without alpha leakage
         router.set_draw_mode(true);
         let outside_drawing = router.resolve_window_passthrough(-1500, 0, origin, scale);
         assert_eq!(
             outside_drawing,
             PassthroughDecision {
                 hud_transparent: true,
-                stage_transparent: false,
+                stage_transparent: true,
                 hud_activatable: false,
             }
         );
+        assert!(!router.is_over_hud(-1500, 0, origin, scale));
+        assert!(router.is_over_hud(-1880, 50, origin, scale));
+        assert!(router.is_over_stage_interactive(-1200, 350, origin, scale));
 
         // 4. Cursor over stage camera rect with draw_mode = false -> HUD passes through, stage catches drag
         router.set_draw_mode(false);

@@ -38,8 +38,8 @@ You are solely responsible for the monitors, application windows, regions, camer
 3. Capture, Audio & Phone Camera Connections
 Monitor, window, and region capture, microphone/system audio capture, and optional local Wi-Fi QR or USB Android phone camera bridges are active only when you enable them. You may stop recording, disarm the overlay, or disconnect phone camera bridges at any time.
 
-4. Pro Trial & Smart System Licensing
-SmartCast Desktop includes a 3-day full-Pro free trial. Permanent Pro features unlock via a valid Smart System license key (`SC-...` / `SS-...`) or offline SmartCast Pro key (`SMARTCAST-PRO-...`). Keep your personal license key private."
+4. Pro Trial, Creator Ownership & Smart System Licensing
+SmartCast Desktop includes a 3-day full-Pro free trial. You retain 100% ownership and commercial rights to all recordings and decks you create. Permanent Pro features unlock via a valid Smart System license key (`SC-...` / `SS-...`) or offline SmartCast Pro key (`SMARTCAST-PRO-...`). Keep your personal license key private; tampering with license checks or redistributing paid keys is prohibited. Full Terms, EULA & 14-Day Refund Policy: https://smartstudioo.vercel.app/legal/terms.html"
             .to_string(),
         privacy_title: "SmartCast Desktop Privacy Policy".to_string(),
         privacy_body: "\
@@ -53,7 +53,8 @@ SmartCast Desktop does not collect analytics, crash telemetry, advertising ident
 
 3. One-Time Smart System License Verification & Local Storage
 • Only when you manually activate a Smart System cloud key (`SC-*` / `SS-*`) does SmartCast perform a read-only HTTPS lookup to verify that key's status and cache the result locally for offline use.
-• Settings, callout decks, and optional salted App Lock PIN hashes remain stored locally on your machine (`%APPDATA%\\SmartCast`) and can be cleared or uninstalled at any time."
+• Settings, callout decks, and optional salted App Lock PIN hashes remain stored locally on your machine (`%APPDATA%\\SmartCast`) and can be cleared or uninstalled at any time.
+• Data Protection & Rights (Nigeria NDPA 2023, GDPR & CCPA): We never sell personal data. For access, correction, or deletion requests, contact privacy@smartstudio.app. Full Privacy Policy: https://smartstudioo.vercel.app/legal/privacy.html"
             .to_string(),
     }
 }
